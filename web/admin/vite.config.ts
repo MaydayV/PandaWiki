@@ -8,7 +8,7 @@ import { execSync } from 'child_process';
 const FLY_VERSION_RULE = {
   major: 2,
   feature: 6,
-  release: 21,
+  release: 22,
   featureStartCommit: '9f001318',
 };
 

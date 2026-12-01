@@ -234,6 +234,13 @@ sudo docker compose up -d --force-recreate panda-wiki-api panda-wiki-consumer pa
 - 说明：
   - 乘风版坚持“借风而起，向远而行”，在功能迭代中优先保证线上稳定与可维护性。
 
+## 追加记录（2026-12-01，发布 FV2.6.22.2111）
+- 版本号：`FV2.6.22.2111`。
+- 调整范围：
+  - 将 `web/app/package.json` 的 `eslint-config-next` 与 `@next/eslint-plugin-next` 同步升级至 `16.4.6` 并更新 `web/pnpm-lock.yaml`，与上游 PR #1853 完全对齐。
+  - 规范修复 `web/app` 中 6 个存量文件（`AiQaContent.tsx`、`provider/index.tsx`、`ConfirmModal.tsx`、`views/editor/index.tsx`、`views/node/DocContent.tsx`、`components/header/index.tsx`）在 `eslint-plugin-react-hooks@7.1.1` 与 `@next/next` 下的全部 11 条 error 与 2 条 warning，`pnpm exec eslint . --max-warnings=0` 零报错零告警通过。
+  - 同步更新 `README.md`、`docs/DEPLOYMENT.md`、`docs/CHANGELOG_FV.md`、`docs/deploy/install.sh`、`docs/deploy/docker-compose.build.yml`、`docs/deploy/native/deploy.sh`、`backend/Dockerfile.api` 与后台版本构建配置中的默认发布版本号。
+
 ## 追加记录（2026-12-01，发布 FV2.6.21.2111）
 - 版本号：`FV2.6.21.2111`。
 - 调整范围：

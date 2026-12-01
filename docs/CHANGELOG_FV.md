@@ -1,5 +1,17 @@
 # 乘风版更新日志
 
+## 版本 FV2.6.22 — 前台 ESLint 16.4.6 对齐与 React Hooks / 路由规范化修复
+
+- **前台开发依赖对齐（`web/app`）**：
+  - 与上游 `v3.87.8`（PR #1853）完全对齐，将 `web/app/package.json` 中的 `eslint-config-next` 与 `@next/eslint-plugin-next` 同步升级至 `16.4.6`，并更新 `web/pnpm-lock.yaml`。
+- **React Hooks 与 Next.js 路由规范修复（0 error / 0 warning）**：
+  - `web/app/src/components/QaModal/AiQaContent.tsx`：上移 `useStore` / `useI18n` / `tRef` 消除前向闭包告警（`react-hooks/preserve-manual-memoization`），图片预览 ID 改用 `uuidv4()`（`react-hooks/purity`）。
+  - `web/app/src/provider/index.tsx`：`props.locale` 改用 render 期状态比对同步，`catalogShow` 改为按目录配置键值派生，`CATALOG_WIDTH` 改用 `useSyncExternalStore` 读写 `localStorage`，`isMobile` 直接使用 `useMediaQuery` SSR 安全参数，消除全部 4 处 `react-hooks/set-state-in-effect`。
+  - `web/app/src/views/editor/edit/ConfirmModal.tsx`：修正 `'use client';` 指令并改用 `prevOpen` 状态比对重置输入。
+  - `web/app/src/views/editor/index.tsx` 与 `web/app/src/components/header/index.tsx`：移除多余 effect 状态同步，将 `window.location.href` 站内跳转统一为 Next.js `useRouter` 导航。
+  - `web/app/src/views/node/DocContent.tsx`：内联评论拉取逻辑（保留竞态清理）并将 `handleSubmit` 移入按钮点击回调，消除 `react-hooks/set-state-in-effect` 与 `react-hooks/refs`。
+- **版本同步**：发布版本号由 `FV2.6.21.2111` 升级至 `FV2.6.22.2111`。
+
 ## 版本 FV2.6.21 — 合入上游安全加固（文件上传、Markdown2 XSS、静态文件响应头）与依赖对齐
 
 - **上传与静态文件安全加固（`backend` / `web/admin`）**：
