@@ -1,8 +1,10 @@
 package http
 
 import (
+	"mime"
 	"net/http"
 	"net/http/httputil"
+	"path"
 	"strings"
 
 	"github.com/labstack/echo/v4"
@@ -39,8 +41,7 @@ func RegisterStaticFileRoutes(e *echo.Echo, cfg *config.Config) {
 	}
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		if resp.Request != nil {
-			resp.Header.Set("Content-Disposition", "attachment")
-			resp.Header.Set("X-Content-Type-Options", "nosniff")
+			applyStaticFileSecurityHeaders(resp.Request.URL.Path, resp.Header)
 		}
 		return nil
 	}
@@ -48,4 +49,25 @@ func RegisterStaticFileRoutes(e *echo.Echo, cfg *config.Config) {
 	handler := echo.WrapHandler(proxy)
 	e.GET("/static-file/*", handler)
 	e.HEAD("/static-file/*", handler)
+}
+
+func applyStaticFileSecurityHeaders(requestPath string, headers http.Header) {
+	rawCT := headers.Get("Content-Type")
+	mediaType, _, err := mime.ParseMediaType(rawCT)
+	if err != nil {
+		mediaType = strings.TrimSpace(strings.SplitN(rawCT, ";", 2)[0])
+	}
+
+	base := path.Base(requestPath)
+	isPDFPath := len(base) > len(".pdf") && strings.EqualFold(path.Ext(base), ".pdf")
+	isPDFMime := strings.EqualFold(mediaType, "application/pdf")
+
+	headers.Set("X-Content-Type-Options", "nosniff")
+	if isPDFPath && isPDFMime {
+		headers.Set("Content-Disposition", "inline")
+		headers.Del("Content-Security-Policy")
+		return
+	}
+	headers.Set("Content-Disposition", "attachment")
+	headers.Set("Content-Security-Policy", "sandbox; default-src 'none'")
 }
