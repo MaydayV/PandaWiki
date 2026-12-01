@@ -3,8 +3,8 @@ import { postShareProV1ContributeSubmit } from '@/request/pro/ShareContribute';
 import { V1NodeDetailResp } from '@/request/types';
 import { message } from '@ctzhian/ui';
 import { Box, Stack, useMediaQuery } from '@mui/material';
-import { useParams } from 'next/navigation';
-import { createContext, useContext, useEffect, useState } from 'react';
+import { useParams, useRouter } from 'next/navigation';
+import { createContext, useContext, useState } from 'react';
 import Edit from './edit';
 import { useI18n } from '@/i18n/useI18n';
 
@@ -34,7 +34,10 @@ export const useWrapContext = () => {
 
 const DocEditor = () => {
   const { id } = useParams();
-  const isWideScreen = useMediaQuery('(min-width:1400px)');
+  const router = useRouter();
+  const isWideScreen = useMediaQuery('(min-width:1400px)', {
+    defaultMatches: true,
+  });
   const { t } = useI18n();
   const [saveLoading, setSaveLoading] = useState(false);
   const [nodeDetail, setNodeDetail] = useState<V1NodeDetailResp | null>(
@@ -45,7 +48,17 @@ const DocEditor = () => {
           content: '',
         },
   );
-  const [catalogOpen, setCatalogOpen] = useState(true);
+  const [catalogOpenState, setCatalogOpenState] = useState<{
+    wide: boolean;
+    open: boolean;
+  }>({ wide: isWideScreen, open: isWideScreen });
+  const catalogOpen =
+    catalogOpenState.wide === isWideScreen
+      ? catalogOpenState.open
+      : isWideScreen;
+  const setCatalogOpen = (open: boolean) => {
+    setCatalogOpenState({ wide: isWideScreen, open });
+  };
 
   const onSave = (
     content: string,
@@ -85,7 +98,7 @@ const DocEditor = () => {
                 // 最终兜底：跳转到首页
                 setTimeout(() => {
                   if (!document.hidden) {
-                    window.location.href = '/';
+                    router.push('/');
                   }
                 }, 50);
               }
@@ -101,10 +114,6 @@ const DocEditor = () => {
         throw error;
       });
   };
-
-  useEffect(() => {
-    setCatalogOpen(isWideScreen);
-  }, [isWideScreen]);
 
   return (
     <Stack

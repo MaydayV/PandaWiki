@@ -120,68 +120,72 @@ const DocContent = ({
       // 跨文档导航不重挂载：用 cleanup 把过期请求标记为 stale，
       // 避免旧文档的评论响应覆盖新文档的评论列表
       let active = true;
-      getComment(() => !active);
+      const loadComments = async () => {
+        try {
+          const res = await getShareV1CommentList({ id: docId });
+          if (!active) return;
+          setCommentList(res.data ?? []);
+        } catch {
+          if (!active) return;
+          // 加载失败时清空列表，走下方空态提示
+          setCommentList([]);
+        }
+      };
+      void loadComments();
       return () => {
         active = false;
       };
     }
-  }, [
-    docId,
-    info?.kb_id,
-    appDetail?.web_app_comment_settings?.is_enable,
-    getComment,
-  ]);
+  }, [docId, info?.kb_id, appDetail?.web_app_comment_settings?.is_enable]);
 
-  const onSubmit = handleSubmit(
-    async (data: { content: string; name: string }) => {
-      setCommentLoading(true);
-      let token = '';
+  const submitComment = async (data: { content: string; name: string }) => {
+    setCommentLoading(true);
+    let token = '';
 
-      try {
-        const Cap = (await import('@cap.js/widget')).default;
-        const cap = new Cap({
-          apiEndpoint: `${basePath}/share/v1/captcha/`,
-        });
-        const solution = await cap.solve();
-        token = solution.token;
-      } catch (error) {
-        message.error(t('chat.validationFailed'));
-        console.log(error, 'error---------');
-        setCommentLoading(false);
-        return;
+    try {
+      const Cap = (await import('@cap.js/widget')).default;
+      const cap = new Cap({
+        apiEndpoint: `${basePath}/share/v1/captcha/`,
+      });
+      const solution = await cap.solve();
+      token = solution.token;
+    } catch (error) {
+      message.error(t('chat.validationFailed'));
+      console.log(error, 'error---------');
+      setCommentLoading(false);
+      return;
+    }
+
+    try {
+      // 先上传所有图片
+      let imageUrls: string[] = [];
+      if (commentImages.length > 0 && commentInputRef.current) {
+        imageUrls = await commentInputRef.current.uploadImages();
       }
 
-      try {
-        // 先上传所有图片
-        let imageUrls: string[] = [];
-        if (commentImages.length > 0 && commentInputRef.current) {
-          imageUrls = await commentInputRef.current.uploadImages();
-        }
+      await postShareV1Comment({
+        content: data.content,
+        pic_urls: imageUrls,
+        node_id: docId,
+        user_name: data.name,
+        captcha_token: token,
+      });
 
-        await postShareV1Comment({
-          content: data.content,
-          pic_urls: imageUrls,
-          node_id: docId,
-          user_name: data.name,
-          captcha_token: token,
-        });
-
-        getComment();
-        reset();
-        commentInputRef.current?.clearImages();
-        setCommentImages([]);
-        message.success(
-          appDetail?.web_app_comment_settings?.moderation_enable
-            ? t('node.commentPending')
-            : t('node.commentSuccess'),
-        );
-      } catch (error: any) {
-        console.log(error.message || t('node.commentFailed'));
-      } finally {
-        setCommentLoading(false);
-      }
-    },
-  );
+      getComment();
+      reset();
+      commentInputRef.current?.clearImages();
+      setCommentImages([]);
+      message.success(
+        appDetail?.web_app_comment_settings?.moderation_enable
+          ? t('node.commentPending')
+          : t('node.commentSuccess'),
+      );
+    } catch (error: any) {
+      console.log(error.message || t('node.commentFailed'));
+    } finally {
+      setCommentLoading(false);
+    }
+  };
 
   useEffect(() => {
     window.CAP_CUSTOM_WASM_URL =
@@ -191,8 +195,12 @@ const DocContent = ({
   if (!editorRef || !info) return null;
 
   const renderIp = (ip_address: any = {}) => {
-    const { city = '', country = t('common.unknown'), province = '', ip } =
-      ip_address;
+    const {
+      city = '',
+      country = t('common.unknown'),
+      province = '',
+      ip,
+    } = ip_address;
     const isChina = country === '中国' || country === 'China';
     return (
       <>
@@ -207,7 +215,9 @@ const DocContent = ({
   const onCopyDocMd = () => {
     let context = editorRef.getMarkdown() || '';
     // 如果设置了追加尾缀，则在复制内容后添加尾缀
-    if (kbDetail?.settings?.copy_setting === ConstsCopySetting.CopySettingAppend) {
+    if (
+      kbDetail?.settings?.copy_setting === ConstsCopySetting.CopySettingAppend
+    ) {
       context += resolveCopyAppendSuffix({
         copySetting: kbDetail?.settings?.copy_setting,
         copyAppendContent: kbDetail?.settings?.copy_append_content,
@@ -225,10 +235,18 @@ const DocContent = ({
 
   const docMetaItems: React.ReactNode[] = [];
   if (showCreatedAt && info?.created_at) {
-    docMetaItems.push(t('node.createdAgo', { time: dayjs(info.created_at).fromNow() }));
+    docMetaItems.push(
+      t('node.createdAgo', { time: dayjs(info.created_at).fromNow() }),
+    );
   }
-  if (showUpdatedAt && info?.updated_at && info.updated_at.slice(0, 1) !== '0') {
-    docMetaItems.push(t('node.updatedAgo', { time: dayjs(info.updated_at).fromNow() }));
+  if (
+    showUpdatedAt &&
+    info?.updated_at &&
+    info.updated_at.slice(0, 1) !== '0'
+  ) {
+    docMetaItems.push(
+      t('node.updatedAgo', { time: dayjs(info.updated_at).fromNow() }),
+    );
   }
   if (showWordCount && !!characterCount && characterCount > 0) {
     docMetaItems.push(t('node.words', { count: characterCount }));
@@ -508,7 +526,7 @@ const DocContent = ({
             >
               <Button
                 variant='contained'
-                onClick={onSubmit}
+                onClick={e => handleSubmit(submitComment)(e)}
                 loading={commentLoading}
               >
                 {t('node.send')}

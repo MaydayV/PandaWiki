@@ -9,6 +9,7 @@ import {
   useContext,
   useEffect,
   useState,
+  useSyncExternalStore,
   Dispatch,
   SetStateAction,
 } from 'react';
@@ -51,6 +52,38 @@ interface StoreContextType {
   navDataMap?: Record<string, NodeListItem[]>;
 }
 
+const CATALOG_WIDTH_STORAGE_KEY = 'CATALOG_WIDTH';
+const catalogWidthListeners = new Set<() => void>();
+let catalogWidthWindowBound = false;
+
+function subscribeCatalogWidth(listener: () => void) {
+  catalogWidthListeners.add(listener);
+  if (typeof window !== 'undefined' && !catalogWidthWindowBound) {
+    catalogWidthWindowBound = true;
+    window.addEventListener('storage', event => {
+      if (event.key === null || event.key === CATALOG_WIDTH_STORAGE_KEY) {
+        catalogWidthListeners.forEach(cb => cb());
+      }
+    });
+  }
+  return () => {
+    catalogWidthListeners.delete(listener);
+  };
+}
+
+function getCatalogWidthSnapshot(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(CATALOG_WIDTH_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function getCatalogWidthServerSnapshot(): string | null {
+  return null;
+}
+
 export const StoreContext = createContext<StoreContextType | undefined>(
   undefined,
 );
@@ -80,9 +113,15 @@ export default function StoreProvider({
 
   const catalogSettings = kbDetail?.settings?.catalog_settings;
 
-  const [catalogWidth, setCatalogWidth] = useState<number>(() => {
-    return catalogSettings?.catalog_width || 260;
-  });
+  const savedCatalogWidth = useSyncExternalStore(
+    subscribeCatalogWidth,
+    getCatalogWidthSnapshot,
+    getCatalogWidthServerSnapshot,
+  );
+  const catalogWidth =
+    Number(savedCatalogWidth) > 0
+      ? Number(savedCatalogWidth)
+      : catalogSettings?.catalog_width || 260;
   const [nodeList, setNodeList] = useState<NodeListItem[] | undefined>(
     initialNodeList,
   );
@@ -96,11 +135,13 @@ export default function StoreProvider({
     return resolveEffectiveLocale({ configuredLanguage });
   });
 
-  useEffect(() => {
+  const [prevPropLocale, setPrevPropLocale] = useState(props.locale);
+  if (props.locale !== prevPropLocale) {
+    setPrevPropLocale(props.locale);
     if (props.locale) {
       setLocalLocale(props.locale);
     }
-  }, [props.locale]);
+  }
 
   const activeLocale =
     props.locale === undefined && context.locale ? context.locale : localLocale;
@@ -118,20 +159,26 @@ export default function StoreProvider({
     dayjs.locale(toDayjsLocale(nextLocale));
   };
 
-  const [catalogShow, setCatalogShow] = useState(
-    catalogSettings?.catalog_visible !== 2,
-  );
-  const [isMobile, setIsMobile] = useState(mobile);
+  const defaultCatalogShow = catalogSettings?.catalog_visible !== 2;
+  const catalogShowKey = kbDetail
+    ? `${kbDetail.name}:${kbDetail.base_url ?? ''}:${catalogSettings?.catalog_visible ?? ''}`
+    : '';
+  const [catalogShowState, setCatalogShowState] = useState<{
+    key: string;
+    value: boolean;
+  }>({ key: catalogShowKey, value: defaultCatalogShow });
+  const catalogShow =
+    catalogShowState.key === catalogShowKey
+      ? catalogShowState.value
+      : defaultCatalogShow;
+  const setCatalogShow = (value: boolean) => {
+    setCatalogShowState({ key: catalogShowKey, value });
+  };
   const theme = useTheme();
-  const mediaQueryResult = useMediaQuery(theme.breakpoints.down('lg'), {
+  const isMobile = useMediaQuery(theme.breakpoints.down('lg'), {
+    defaultMatches: Boolean(mobile),
     noSsr: true,
   });
-
-  useEffect(() => {
-    if (kbDetail) {
-      setCatalogShow(catalogSettings?.catalog_visible !== 2);
-    }
-  }, [kbDetail, catalogSettings?.catalog_visible]);
 
   useEffect(() => {
     dayjs.locale(toDayjsLocale(activeLocale));
@@ -139,17 +186,6 @@ export default function StoreProvider({
       document.documentElement.lang = activeLocale;
     }
   }, [activeLocale]);
-
-  useEffect(() => {
-    const savedWidth = window.localStorage.getItem('CATALOG_WIDTH');
-    if (Number(savedWidth) > 0) {
-      setCatalogWidth(Number(savedWidth));
-    }
-  }, []);
-
-  useEffect(() => {
-    setIsMobile(mediaQueryResult);
-  }, [mediaQueryResult]);
 
   return (
     <StoreContext.Provider
@@ -172,8 +208,17 @@ export default function StoreProvider({
         tree,
         setTree,
         setCatalogWidth: value => {
-          setCatalogWidth(value);
-          window.localStorage.setItem('CATALOG_WIDTH', value.toString());
+          if (typeof window !== 'undefined') {
+            try {
+              window.localStorage.setItem(
+                CATALOG_WIDTH_STORAGE_KEY,
+                value.toString(),
+              );
+            } catch {
+              // 忽略存储异常
+            }
+            catalogWidthListeners.forEach(cb => cb());
+          }
         },
         qaModalOpen,
         setQaModalOpen,

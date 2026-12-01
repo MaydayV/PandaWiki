@@ -6,6 +6,7 @@ import { postShareProV1AuthLogout } from '@/request/pro/ShareAuth';
 import { IconDengchu } from '@panda-wiki/icons';
 import { useStore } from '@/provider';
 import { useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import ErrorIcon from '@mui/icons-material/Error';
 import { Modal } from '@ctzhian/ui';
 import {
@@ -26,12 +27,11 @@ interface HeaderProps {
 const LogoutButton = () => {
   const [open, setOpen] = useState(false);
   const { t } = useI18n();
+  const router = useRouter();
   const handleLogout = () => {
     return postShareProV1AuthLogout().then(() => {
-      // 使用当前页面的协议（http 或 https）
-      const protocol = window.location.protocol;
-      const host = window.location.host;
-      window.location.href = `${protocol}//${host}/auth/login`;
+      router.replace('/auth/login');
+      router.refresh();
     });
   };
   return (

@@ -171,6 +171,12 @@ const AiQaContent: React.FC<{
 
   const searchParams = useSearchParams();
   const basePath = useBasePath();
+  const { mobile = false, kbDetail, qaModalOpen } = useStore();
+  const { t, locale } = useI18n();
+  const tRef = useRef(t);
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
 
   // 使用智能滚动 hook（内置 ResizeObserver 自动监听内容高度变化，自动滚动）
   const { setShouldAutoScroll } = useSmartScroll({
@@ -250,7 +256,7 @@ const AiQaContent: React.FC<{
         const localUrl = URL.createObjectURL(file);
 
         newImages.push({
-          id: Date.now().toString() + Math.random(),
+          id: uuidv4(),
           url: localUrl,
           file,
         });
@@ -610,12 +616,6 @@ const AiQaContent: React.FC<{
     setThinking(4);
   };
 
-  const { mobile = false, kbDetail, qaModalOpen } = useStore();
-  const { t, locale } = useI18n();
-  const tRef = useRef(t);
-  useEffect(() => {
-    tRef.current = t;
-  }, [t]);
   const statusText = useMemo<Record<ThinkingStatus, string>>(
     () => ({
       1: t('chat.searching'),

@@ -1,5 +1,5 @@
-'use effect';
-import React, { useEffect, useState } from 'react';
+'use client';
+import React, { useState } from 'react';
 import { Modal, message } from '@ctzhian/ui';
 import { Box, TextField, Typography, styled, FormLabel } from '@mui/material';
 import { IconCorrection } from '@panda-wiki/icons';
@@ -67,10 +67,12 @@ const ConfirmModal = ({ open, onCancel, onOk }: ConfirmModalProps) => {
   const [reason, setReason] = useState('');
   const [reasonError, setReasonError] = useState(false);
 
-  useEffect(() => {
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
     setReason('');
     setReasonError(false);
-  }, [open]);
+  }
 
   const handleOk = async () => {
     if (!reason) {
