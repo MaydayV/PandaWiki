@@ -234,6 +234,13 @@ sudo docker compose up -d --force-recreate panda-wiki-api panda-wiki-consumer pa
 - 说明：
   - 乘风版坚持“借风而起，向远而行”，在功能迭代中优先保证线上稳定与可维护性。
 
+## 追加记录（2026-12-01，发布 FV2.6.21.2111）
+- 版本号：`FV2.6.21.2111`。
+- 调整范围：
+  - 合入上游 `chaitin/PandaWiki` PR #1850 安全加固：共享图片上传补充 `MaxBytesReader` 上限、文件头 MIME 魔数校验与 `UploadImageFile` 扩展名双重拦截（并补充 `file_upload_test.go`）；`MarkDown2` 收敛 HTML 标签白名单与 `<img>`/`<a>` 匹配规则并移除 `ThinkingComponent` 的 `dangerouslySetInnerHTML`（补充 `markdown-security.test.cjs`）；同步加固 Nginx 与 Go 后端 `/static-file/*` 安全响应头（补充 `static_file_test.go`）。
+  - 对齐上游 PR #1853（`v3.87.8`）：将 `web/app/package.json` 中的 `next` 声明从 `16.4.1` 对齐为 `16.4.6`。
+  - 同步更新 `README.md`、`docs/DEPLOYMENT.md`、`docs/CHANGELOG_FV.md`、`docs/deploy/install.sh`、`docs/deploy/docker-compose.build.yml`、`docs/deploy/native/deploy.sh`、`backend/Dockerfile.api` 与后台版本构建配置中的默认发布版本号。
+
 ## 追加记录（2026-11-23，发布 FV2.6.20.2111）
 - 版本号：`FV2.6.20.2111`。
 - 调整范围：

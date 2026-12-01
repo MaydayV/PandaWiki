@@ -1,5 +1,17 @@
 # 乘风版更新日志
 
+## 版本 FV2.6.21 — 合入上游安全加固（文件上传、Markdown2 XSS、静态文件响应头）与依赖对齐
+
+- **上传与静态文件安全加固（`backend` / `web/admin`）**：
+  - 合入上游 `chaitin/PandaWiki` PR #1850：共享图片上传增加 `http.MaxBytesReader` 请求体积上限（`10 MiB + 1 MiB`）与临时文件清理，新增 `UploadImageFile` 校验文件扩展名并强制嗅探文件头真实图像 MIME（`jpeg` / `png` / `webp`），同时校验原始与检测后扩展名是否被禁用（保留 `AppTypeWidget` 校验与双语提示、以及管理端上传的 `resolveSafeUploadContentType` 和 fail-closed 黑名单策略）。
+  - 同步升级 `/static-file/*` 代理安全响应头：Nginx（`web/admin/server.conf`）改用 `$uri` + `$upstream_http_content_type` 精确判定合法 PDF `inline` 预览；Go 后端（`backend/server/http/static_file.go`）同步实现同等策略，非真实 PDF 一律强制 `Content-Disposition: attachment`、`X-Content-Type-Options: nosniff` 与 `Content-Security-Policy: sandbox; default-src 'none'`。
+- **前台 Markdown2 XSS 修复与测试（`web/app`）**：
+  - 合入上游 PR #1850 对 `MarkDown2` 的渲染收敛：转义链接 `href`、`isAllowedTag` / `<think>` / `<error>` 改为整 token 精确匹配、锚定 `<img>` 标签边界阻止尾部拼接恶意标签；`ThinkingComponent` 移除 `dangerouslySetInnerHTML` 改为纯文本渲染。
+  - 新增 `backend/usecase/file_upload_test.go`、`backend/server/http/static_file_test.go` 与 `web/app/tests/markdown-security.test.cjs` 安全回归测试。
+- **依赖版本对齐与发布同步**：
+  - 对齐上游 `v3.87.8`（PR #1853），将 `web/app/package.json` 的 `next` 声明统一为 `16.4.6`（与 `web/pnpm-workspace.yaml` 保持一致）。
+  - 发布版本号由 `FV2.6.20.2111` 升级至 `FV2.6.21.2111`。
+
 ## 版本 FV2.6.20 — 前台全链路双语闭环、访客语言切换与文档 AI 翻译入口
 
 - **前台与共享组件双语闭环（`web/app` / `@panda-wiki/ui`）**：
