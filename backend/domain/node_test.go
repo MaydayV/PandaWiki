@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"database/sql/driver"
 	"encoding/json"
 	"testing"
 
@@ -8,16 +9,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestNodeMetaPersistsContentAndRequestKeysSeparately(t *testing.T) {
+func TestNodeMetaValueReceiverPreservesInternalFields(t *testing.T) {
 	original := NodeMeta{
-		Summary:               "summary",
+		Summary: "summary",
+		GitHubSync: &NodeGitHubSync{
+			Repo:   "owner/repo",
+			Path:   "docs/guide.md",
+			SHA:    "abc123",
+			Images: map[string]string{"img.png:sha1": "/static-file/k1"},
+		},
 		LastSummaryContentKey: "summary-content-key",
 		LastSummaryRequestID:  "summary-request-id",
 		LastVectorContentKey:  "vector-content-key",
 		LastVectorRequestID:   "vector-request-id",
 	}
 
-	value, err := original.Value()
+	// Pass NodeMeta by value (as GORM does for struct fields and map[string]any{"meta": node.Meta}).
+	var valuer driver.Valuer = original
+	value, err := valuer.Value()
 	require.NoError(t, err)
 
 	data, ok := value.([]byte)
@@ -26,6 +35,12 @@ func TestNodeMetaPersistsContentAndRequestKeysSeparately(t *testing.T) {
 		"summary": "summary",
 		"emoji": "",
 		"content_type": "",
+		"github_sync": {
+			"repo": "owner/repo",
+			"path": "docs/guide.md",
+			"sha": "abc123",
+			"images": {"img.png:sha1": "/static-file/k1"}
+		},
 		"last_summary_content_key": "summary-content-key",
 		"last_summary_request_id": "summary-request-id",
 		"last_vector_content_key": "vector-content-key",
@@ -38,15 +53,36 @@ func TestNodeMetaPersistsContentAndRequestKeysSeparately(t *testing.T) {
 }
 
 func TestNodeMetaInternalKeysAreNotExposed(t *testing.T) {
-	meta := NodeMeta{
-		Summary:               "summary",
-		LastSummaryContentKey: "summary-content-key",
-		LastSummaryRequestID:  "summary-request-id",
-		LastVectorContentKey:  "vector-content-key",
-		LastVectorRequestID:   "vector-request-id",
+	node := Node{
+		ID:   "node-1",
+		Name: "Doc",
+		Meta: NodeMeta{
+			Summary: "summary",
+			GitHubSync: &NodeGitHubSync{
+				Repo: "owner/repo",
+				Path: "docs/guide.md",
+				SHA:  "abc123",
+			},
+			LastSummaryContentKey: "summary-content-key",
+			LastSummaryRequestID:  "summary-request-id",
+			LastVectorContentKey:  "vector-content-key",
+			LastVectorRequestID:   "vector-request-id",
+		},
 	}
 
-	data, err := json.Marshal(meta)
+	metaData, err := json.Marshal(node.Meta)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"summary":"summary","emoji":"","content_type":""}`, string(data))
+	assert.JSONEq(t, `{"summary":"summary","emoji":"","content_type":""}`, string(metaData))
+
+	nodeData, err := json.Marshal(node)
+	require.NoError(t, err)
+	for _, hiddenKey := range []string{
+		"github_sync",
+		"last_summary_content_key",
+		"last_summary_request_id",
+		"last_vector_content_key",
+		"last_vector_request_id",
+	} {
+		assert.NotContains(t, string(nodeData), hiddenKey)
+	}
 }

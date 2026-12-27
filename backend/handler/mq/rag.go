@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"github.com/chaitin/panda-wiki/config"
 	"github.com/chaitin/panda-wiki/consts"
@@ -133,20 +134,16 @@ func (h *RAGMQHandler) ProcessVectorRequest(ctx context.Context, request *domain
 			}
 			return fmt.Errorf("update node release doc_id failed: %w", err)
 		}
-		oldDocIDs, err := h.nodeRepo.GetOldNodeDocIDsByNodeID(ctx, nodeRelease.ID, nodeRelease.NodeID)
-		if err != nil {
+		if err := h.nodeRepo.CleanupOldNodeDocIDs(ctx, nodeRelease.ID, nodeRelease.NodeID, func(tx *gorm.DB, oldDocIDs []string) error {
+			if pgRAG, ok := h.rag.(*rag.PGRAG); ok {
+				return pgRAG.DeleteRecordsTx(tx, kb.DatasetID, oldDocIDs)
+			}
+			return h.rag.DeleteRecords(ctx, kb.DatasetID, oldDocIDs)
+		}); err != nil {
 			if h.config.RAG.Provider == "pg" {
 				_ = h.markNodeRagFailed(ctx, nodeRelease.NodeID, err.Error())
 			}
-			return fmt.Errorf("get old doc ids failed: %w", err)
-		}
-		if len(oldDocIDs) > 0 {
-			if err := h.rag.DeleteRecords(ctx, kb.DatasetID, oldDocIDs); err != nil {
-				if h.config.RAG.Provider == "pg" {
-					_ = h.markNodeRagFailed(ctx, nodeRelease.NodeID, err.Error())
-				}
-				return fmt.Errorf("delete old rag records failed: %w", err)
-			}
+			return fmt.Errorf("cleanup old rag records failed: %w", err)
 		}
 		if err := h.nodeRepo.UpdateNodeReleaseVectorState(ctx, request.NodeReleaseID, dedupeKey, request.RequestID); err != nil {
 			if h.config.RAG.Provider == "pg" {

@@ -172,31 +172,12 @@ func (u *KnowledgeBaseUsecase) CreateKBRelease(ctx context.Context, req *domain.
 	// releaseIDs 提升到函数作用域：KB release 创建失败时补偿回退需要它
 	var releaseIDs []string
 	if len(req.NodeIDs) > 0 {
-		// create published nodes
-		ids, err := u.nodeRepo.CreateNodeReleases(ctx, req.KBID, userId, req.NodeIDs)
+		// 发布快照与 PG rag_jobs 入队在同一个 DB 事务中完成，避免节点已 Published 但未入队
+		ids, err := u.nodeRepo.CreateNodeReleasesAndEnqueueRagJobs(ctx, req.KBID, userId, req.NodeIDs)
 		if err != nil {
 			return "", fmt.Errorf("failed to create published nodes: %w", err)
 		}
 		releaseIDs = ids
-		if len(releaseIDs) > 0 {
-			// async upsert vector content via mq
-			nodeContentVectorRequests := make([]*domain.NodeReleaseVectorRequest, 0)
-			for _, releaseID := range releaseIDs {
-				nodeContentVectorRequests = append(nodeContentVectorRequests, &domain.NodeReleaseVectorRequest{
-					KBID:          req.KBID,
-					NodeReleaseID: releaseID,
-					Action:        "upsert",
-				})
-			}
-			if err := u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, nodeContentVectorRequests); err != nil {
-				// 入队失败与 ③ 失败同态：节点 Published + release 已写但不在任何
-				// KB release，补偿回退保持状态机一致
-				if revertErr := u.nodeRepo.RevertNodeReleases(ctx, req.KBID, releaseIDs); revertErr != nil {
-					return "", fmt.Errorf("failed to enqueue rag jobs: %w (compensation also failed: %w)", err, revertErr)
-				}
-				return "", fmt.Errorf("failed to enqueue rag jobs: %w", err)
-			}
-		}
 	}
 
 	release := &domain.KBRelease{
@@ -208,9 +189,7 @@ func (u *KnowledgeBaseUsecase) CreateKBRelease(ctx context.Context, req *domain.
 		CreatedAt:   time.Now(),
 	}
 	if err := u.repo.CreateKBRelease(ctx, release); err != nil {
-		// 补偿：① 已提交（节点 Published + node_releases 已写）但 KB release 失败，
-		// 回退 ① 的结果，避免"节点显示已发布却不在任何 KB release"的中间态；
-		// RAG 入队有 rag_jobs 重试兜底，无需补偿
+		// 补偿：KB release 失败时回退本轮 node_releases 并按原发布历史恢复状态（Draft/Unreleased）
 		if len(releaseIDs) > 0 {
 			if revertErr := u.nodeRepo.RevertNodeReleases(ctx, req.KBID, releaseIDs); revertErr != nil {
 				return "", fmt.Errorf("failed to create kb release: %w (compensation also failed: %w)", err, revertErr)
@@ -758,13 +737,17 @@ func (u *KnowledgeBaseUsecase) ReindexRAG(ctx context.Context, kbID string, recr
 		return 0, fmt.Errorf("get knowledge base failed: %w", err)
 	}
 
+	// 先枚举最新已发布快照中的全部文档，避免先删旧 dataset 再查表失败造成不可逆搜索真空。
+	releases, err := u.nodeRepo.ListLatestPublishedNodeReleasesByKB(ctx, kbID)
+	if err != nil {
+		return 0, fmt.Errorf("list published node releases failed: %w", err)
+	}
+
+	oldDatasetID := kb.DatasetID
 	if recreateDataset {
 		newDatasetID, err := u.rag.CreateKnowledgeBase(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("create new dataset failed: %w", err)
-		}
-		if err := u.rag.DeleteKnowledgeBase(ctx, kb.DatasetID); err != nil {
-			return 0, fmt.Errorf("delete old dataset failed: %w", err)
 		}
 		if err := u.repo.UpdateDatasetID(ctx, kbID, newDatasetID); err != nil {
 			return 0, fmt.Errorf("update dataset id failed: %w", err)
@@ -772,12 +755,9 @@ func (u *KnowledgeBaseUsecase) ReindexRAG(ctx context.Context, kbID string, recr
 		kb.DatasetID = newDatasetID
 	}
 
-	releases, err := u.nodeRepo.ListLatestPublishedNodeReleasesByKB(ctx, kbID)
-	if err != nil {
-		return 0, fmt.Errorf("list published node releases failed: %w", err)
-	}
-
 	queued := 0
+	failed := 0
+	var firstErr error
 	for _, release := range releases {
 		if release.Type == domain.NodeTypeFolder {
 			continue
@@ -790,6 +770,10 @@ func (u *KnowledgeBaseUsecase) ReindexRAG(ctx context.Context, kbID string, recr
 				Force:         true,
 			},
 		}); err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
 			u.logger.Error("queue rag reindex failed",
 				log.String("node_release_id", release.ID),
 				log.Error(err))
@@ -806,6 +790,23 @@ func (u *KnowledgeBaseUsecase) ReindexRAG(ctx context.Context, kbID string, recr
 				log.Error(err))
 		}
 		queued++
+	}
+
+	if failed > 0 {
+		if recreateDataset && queued == 0 && oldDatasetID != "" {
+			if restoreErr := u.repo.UpdateDatasetID(ctx, kbID, oldDatasetID); restoreErr != nil {
+				u.logger.Error("restore old dataset id after enqueue failure failed", log.Error(restoreErr))
+			}
+		}
+		return queued, fmt.Errorf("failed to queue %d document(s) for rag reindex (queued %d): %w", failed, queued, firstErr)
+	}
+
+	if recreateDataset && oldDatasetID != "" && oldDatasetID != kb.DatasetID {
+		if err := u.rag.DeleteKnowledgeBase(ctx, oldDatasetID); err != nil {
+			u.logger.Warn("delete old dataset after reindex enqueue failed",
+				log.String("old_dataset_id", oldDatasetID),
+				log.Error(err))
+		}
 	}
 
 	u.logger.Info("rag reindex queued",

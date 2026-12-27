@@ -80,13 +80,19 @@ func (h *GitHubSyncHandler) SaveConfig(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		return h.NewResponseWithError(c, "invalid request", err)
 	}
-	kbID := strings.TrimSpace(req.KBID)
+	bodyKBID := strings.TrimSpace(req.KBID)
+	queryKBID := strings.TrimSpace(c.QueryParam("kb_id"))
+	if bodyKBID != "" && queryKBID != "" && bodyKBID != queryKBID {
+		return h.NewResponseWithError(c, "conflicting kb_id in query and body", nil)
+	}
+	kbID := bodyKBID
 	if kbID == "" {
-		kbID = strings.TrimSpace(c.QueryParam("kb_id"))
+		kbID = queryKBID
 	}
 	if kbID == "" {
 		return h.NewResponseWithError(c, "kb_id is required", nil)
 	}
+	req.KBID = kbID
 	if err := h.usecase.SaveConfig(c.Request().Context(), kbID, &req); err != nil {
 		return h.NewResponseWithError(c, "save github sync config failed", err)
 	}

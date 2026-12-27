@@ -15,11 +15,76 @@ func TestSplitMarkdownChunks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SplitMarkdownChunks failed: %v", err)
 	}
-	if len(chunks) < 2 {
-		t.Fatalf("expected at least 2 chunks, got %d", len(chunks))
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 chunks, got %d: %#v", len(chunks), chunks)
 	}
-	if !strings.Contains(chunks[0], "Title") {
+	if !strings.Contains(chunks[0], "# Title") {
 		t.Fatalf("first chunk should contain title section")
+	}
+	if !strings.Contains(chunks[1], "# Title") || !strings.Contains(chunks[1], "## Section") {
+		t.Fatalf("child section should preserve parent heading breadcrumb, got: %q", chunks[1])
+	}
+}
+
+func TestSplitMarkdownChunksIgnoresCodeBlockComments(t *testing.T) {
+	tiktoken.SetBpeLoader(&utils.Localloader{})
+
+	md := strings.Join([]string{
+		"# Setup",
+		"",
+		"```bash",
+		"# This is a bash comment, not a heading",
+		"echo hello",
+		"## Another comment",
+		"```",
+		"",
+		"~~~python",
+		"# Python comment",
+		"print('ok')",
+		"~~~",
+		"",
+		"## Usage",
+		"",
+		"Run the command.",
+	}, "\n")
+
+	chunks, err := SplitMarkdownChunks(md, 512)
+	if err != nil {
+		t.Fatalf("SplitMarkdownChunks failed: %v", err)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 chunks (code comments must not split), got %d: %#v", len(chunks), chunks)
+	}
+	if !strings.Contains(chunks[0], "# This is a bash comment") || !strings.Contains(chunks[0], "# Python comment") {
+		t.Fatalf("first chunk should keep code blocks intact, got: %q", chunks[0])
+	}
+	if !strings.Contains(chunks[1], "# Setup") || !strings.Contains(chunks[1], "## Usage") {
+		t.Fatalf("second chunk should carry breadcrumb from # Setup, got: %q", chunks[1])
+	}
+}
+
+func TestSplitMarkdownChunksTokenOverlap(t *testing.T) {
+	tiktoken.SetBpeLoader(&utils.Localloader{})
+
+	words := make([]string, 60)
+	for i := range words {
+		words[i] = "tokenword" + strings.Repeat("x", i%3)
+	}
+	text := strings.Join(words, " ")
+
+	chunks, err := SplitMarkdownChunks(text, 20)
+	if err != nil {
+		t.Fatalf("SplitMarkdownChunks failed: %v", err)
+	}
+	if len(chunks) < 3 {
+		t.Fatalf("expected multiple overlapped chunks, got %d", len(chunks))
+	}
+	// Adjacent chunks should share overlapping tokens at the boundary.
+	firstWords := strings.Fields(chunks[0])
+	secondWords := strings.Fields(chunks[1])
+	lastOfFirst := firstWords[len(firstWords)-1]
+	if !strings.Contains(chunks[1], lastOfFirst) && secondWords[0] != lastOfFirst {
+		t.Fatalf("expected ~10%% overlap between chunk 0 (%q) and chunk 1 (%q)", chunks[0], chunks[1])
 	}
 }
 

@@ -14,7 +14,10 @@ import (
 	"github.com/chaitin/panda-wiki/store/pg"
 )
 
-var ErrNoRagJob = errors.New("no rag job available")
+var (
+	ErrNoRagJob            = errors.New("no rag job available")
+	ErrRagJobOwnershipLost = errors.New("rag job ownership lost")
+)
 
 type RagJobRepository struct {
 	db     *pg.DB
@@ -29,6 +32,12 @@ func NewRagJobRepository(db *pg.DB, logger *log.Logger) *RagJobRepository {
 }
 
 func (r *RagJobRepository) Enqueue(ctx context.Context, requests []*domain.NodeReleaseVectorRequest) error {
+	return EnqueueRagJobsTx(r.db.WithContext(ctx), requests)
+}
+
+// EnqueueRagJobsTx enqueues rag_jobs inside an existing GORM transaction so business
+// mutations and async RAG tasks commit or roll back atomically.
+func EnqueueRagJobsTx(tx *gorm.DB, requests []*domain.NodeReleaseVectorRequest) error {
 	if len(requests) == 0 {
 		return nil
 	}
@@ -46,7 +55,7 @@ func (r *RagJobRepository) Enqueue(ctx context.Context, requests []*domain.NodeR
 	}
 	// 分批插入：rag_jobs 10 列，单语句最多约 6553 行（PG 65535 参数上限），
 	// 全站迁移/大 KB 全量发布一次性入队会直接报 too many SQL variables
-	if err := r.db.WithContext(ctx).CreateInBatches(&jobs, 500).Error; err != nil {
+	if err := tx.CreateInBatches(&jobs, 500).Error; err != nil {
 		return fmt.Errorf("create rag jobs: %w", err)
 	}
 	return nil
@@ -96,7 +105,7 @@ RETURNING j.id, j.payload, j.attempts, j.max_attempts
 
 	var req domain.NodeReleaseVectorRequest
 	if err := json.Unmarshal(row.Payload, &req); err != nil {
-		if markErr := r.markFailed(ctx, row.ID, row.Attempts, row.MaxAttempts, err); markErr != nil {
+		if markErr := r.markFailed(ctx, row.ID, workerID, row.Attempts, row.MaxAttempts, err); markErr != nil {
 			r.logger.Error("mark malformed rag job failed", log.Error(markErr))
 		}
 		return nil, nil, fmt.Errorf("unmarshal rag job payload: %w", err)
@@ -104,17 +113,25 @@ RETURNING j.id, j.payload, j.attempts, j.max_attempts
 	return &row, &req, nil
 }
 
-func (r *RagJobRepository) MarkDone(ctx context.Context, jobID string) error {
-	return r.db.WithContext(ctx).Model(&domain.RagJob{}).
-		Where("id = ?", jobID).
+func (r *RagJobRepository) MarkDone(ctx context.Context, jobID, workerID string, attempts int) error {
+	result := r.db.WithContext(ctx).Model(&domain.RagJob{}).
+		Where("id = ? AND status = ? AND locked_by = ? AND attempts = ?",
+			jobID, domain.RagJobStatusProcessing, workerID, attempts).
 		Updates(map[string]interface{}{
 			"status":     domain.RagJobStatusDone,
 			"updated_at": gorm.Expr("NOW()"),
-		}).Error
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrRagJobOwnershipLost
+	}
+	return nil
 }
 
-func (r *RagJobRepository) MarkFailed(ctx context.Context, jobID string, attempts, maxAttempts int, jobErr error) error {
-	return r.markFailed(ctx, jobID, attempts, maxAttempts, jobErr)
+func (r *RagJobRepository) MarkFailed(ctx context.Context, jobID, workerID string, attempts, maxAttempts int, jobErr error) error {
+	return r.markFailed(ctx, jobID, workerID, attempts, maxAttempts, jobErr)
 }
 
 func (r *RagJobRepository) PurgeDone(ctx context.Context, before time.Time) (int64, error) {
@@ -172,7 +189,7 @@ func (r *RagJobRepository) PurgeFailed(ctx context.Context, before time.Time) (i
 	return result.RowsAffected, nil
 }
 
-func (r *RagJobRepository) markFailed(ctx context.Context, jobID string, attempts, maxAttempts int, jobErr error) error {
+func (r *RagJobRepository) markFailed(ctx context.Context, jobID, workerID string, attempts, maxAttempts int, jobErr error) error {
 	status := domain.RagJobStatusPending
 	if attempts >= maxAttempts {
 		status = domain.RagJobStatusFailed
@@ -189,7 +206,15 @@ func (r *RagJobRepository) markFailed(ctx context.Context, jobID string, attempt
 	} else {
 		updates["locked_at"] = nil
 	}
-	return r.db.WithContext(ctx).Model(&domain.RagJob{}).
-		Where("id = ?", jobID).
-		Updates(updates).Error
+	result := r.db.WithContext(ctx).Model(&domain.RagJob{}).
+		Where("id = ? AND status = ? AND locked_by = ? AND attempts = ?",
+			jobID, domain.RagJobStatusProcessing, workerID, attempts).
+		Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrRagJobOwnershipLost
+	}
+	return nil
 }

@@ -55,11 +55,19 @@ type RAGService interface {
 	UpdateDocumentGroupIDs(ctx context.Context, datasetID string, docID string, groupIds []int) error
 	ListDocuments(ctx context.Context, datasetID string, documentIDs []string) ([]Document, error)
 
+	GetDefaultEmbeddingModel(ctx context.Context) (*domain.Model, error)
 	GetModelList(ctx context.Context) ([]*domain.Model, error)
 	AddModel(ctx context.Context, model *domain.Model) (string, error)
 	UpdateModel(ctx context.Context, model *domain.Model) error
 	UpsertModel(ctx context.Context, model *domain.Model) error
 	DeleteModel(ctx context.Context, model *domain.Model) error
+}
+
+// EmbeddingDimensionValidator is optionally implemented by RAG stores (such as PGRAG)
+// that enforce a fixed vector column dimension and must validate new embedding models
+// before replacing existing datasets.
+type EmbeddingDimensionValidator interface {
+	ValidateEmbeddingDimension(ctx context.Context, model *domain.Model) error
 }
 
 func NewRAGService(config *config.Config, logger *log.Logger, db *storepg.DB, models ModelProvider) (RAGService, error) {

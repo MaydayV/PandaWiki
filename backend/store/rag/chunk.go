@@ -8,7 +8,8 @@ import (
 
 const defaultChunkTokenLimit = 512
 
-// SplitMarkdownChunks splits markdown by headings, then by token limit within each section.
+// SplitMarkdownChunks splits markdown by headings (ignoring headings inside fenced code blocks),
+// preserves ancestor heading breadcrumbs on each section, and splits long sections with ~10% token overlap.
 func SplitMarkdownChunks(markdown string, maxTokens int) ([]string, error) {
 	if maxTokens <= 0 {
 		maxTokens = defaultChunkTokenLimit
@@ -34,24 +35,69 @@ func SplitMarkdownChunks(markdown string, maxTokens int) ([]string, error) {
 	return chunks, nil
 }
 
+type headingEntry struct {
+	level int
+	text  string
+}
+
 func splitMarkdownSections(markdown string) []string {
 	lines := strings.Split(markdown, "\n")
 	var sections []string
 	var current strings.Builder
+	var stack []headingEntry
+
+	var inFence bool
+	var fenceChar byte
+	var fenceLen int
+
+	var currentBreadcrumb string
 
 	flush := func() {
-		if current.Len() == 0 {
+		body := strings.TrimSpace(current.String())
+		current.Reset()
+		if body == "" {
 			return
 		}
-		sections = append(sections, current.String())
-		current.Reset()
+		if currentBreadcrumb != "" {
+			sections = append(sections, currentBreadcrumb+"\n"+body)
+		} else {
+			sections = append(sections, body)
+		}
 	}
 
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if isMarkdownHeading(trimmed) && current.Len() > 0 {
-			flush()
+		if char, n, ok := parseFenceLine(line); ok {
+			if !inFence {
+				inFence = true
+				fenceChar = char
+				fenceLen = n
+			} else if char == fenceChar && n >= fenceLen && isClosingFence(line, fenceChar, fenceLen) {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+			}
+			current.WriteString(line)
+			current.WriteByte('\n')
+			continue
 		}
+
+		if !inFence {
+			if level, title, ok := parseATXHeading(line); ok {
+				if current.Len() > 0 {
+					flush()
+				}
+				// Pop headings at the same or deeper level, then push this heading.
+				for len(stack) > 0 && stack[len(stack)-1].level >= level {
+					stack = stack[:len(stack)-1]
+				}
+				currentBreadcrumb = formatHeadingBreadcrumb(stack)
+				stack = append(stack, headingEntry{level: level, text: title})
+				current.WriteString(line)
+				current.WriteByte('\n')
+				continue
+			}
+		}
+
 		current.WriteString(line)
 		current.WriteByte('\n')
 	}
@@ -62,17 +108,82 @@ func splitMarkdownSections(markdown string) []string {
 	return sections
 }
 
-func isMarkdownHeading(line string) bool {
-	if line == "" {
+// parseFenceLine detects CommonMark fenced code block delimiters (``` or ~~~) with up to 3 leading spaces.
+func parseFenceLine(line string) (byte, int, bool) {
+	trimmed := strings.TrimLeft(line, " ")
+	leadingSpaces := len(line) - len(trimmed)
+	if leadingSpaces > 3 || len(trimmed) < 3 {
+		return 0, 0, false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	// Backtick info strings cannot contain backticks (CommonMark spec).
+	if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+func isClosingFence(line string, fenceChar byte, minLen int) bool {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 {
 		return false
 	}
-	if strings.HasPrefix(line, "#") {
-		return true
+	n := 0
+	for n < len(trimmed) && trimmed[n] == fenceChar {
+		n++
 	}
-	if (strings.HasPrefix(line, "==") || strings.HasPrefix(line, "--")) && len(line) >= 2 {
-		return true
+	if n < minLen {
+		return false
 	}
-	return false
+	return strings.TrimSpace(trimmed[n:]) == ""
+}
+
+// parseATXHeading parses a CommonMark ATX heading (# .. ###### followed by whitespace or EOL).
+func parseATXHeading(line string) (int, string, bool) {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 || len(trimmed) == 0 || trimmed[0] != '#' {
+		return 0, "", false
+	}
+	level := 0
+	for level < len(trimmed) && trimmed[level] == '#' {
+		level++
+	}
+	if level == 0 || level > 6 {
+		return 0, "", false
+	}
+	rest := trimmed[level:]
+	if len(rest) > 0 && rest[0] != ' ' && rest[0] != '\t' {
+		return 0, "", false
+	}
+	title := strings.TrimSpace(strings.TrimRight(rest, "# \t"))
+	return level, title, true
+}
+
+func formatHeadingBreadcrumb(ancestors []headingEntry) string {
+	if len(ancestors) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(ancestors))
+	for _, h := range ancestors {
+		if h.text == "" {
+			continue
+		}
+		parts = append(parts, strings.Repeat("#", h.level)+" "+h.text)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " > ")
 }
 
 func splitByTokenLimit(text string, maxTokens int) ([]string, error) {
@@ -85,14 +196,23 @@ func splitByTokenLimit(text string, maxTokens int) ([]string, error) {
 		return []string{text}, nil
 	}
 
-	numChunks := (len(tokens) + maxTokens - 1) / maxTokens
-	result := make([]string, 0, numChunks)
-	for i := 0; i < len(tokens); i += maxTokens {
+	// ~10% sliding overlap keeps boundary context intact while ensuring strict forward progress.
+	overlap := maxTokens / 10
+	step := maxTokens - overlap
+	if step < 1 {
+		step = 1
+	}
+
+	result := make([]string, 0, (len(tokens)+step-1)/step)
+	for i := 0; i < len(tokens); i += step {
 		end := i + maxTokens
 		if end > len(tokens) {
 			end = len(tokens)
 		}
 		result = append(result, encoding.Decode(tokens[i:end]))
+		if end == len(tokens) {
+			break
+		}
 	}
 	return result, nil
 }

@@ -164,18 +164,10 @@ type NodeTranslationContent struct {
 	Summary string `json:"summary,omitempty"`
 }
 
-func (d *NodeMeta) Value() (driver.Value, error) {
-	return json.Marshal(nodeMetaFields{
-		Summary:               d.Summary,
-		Emoji:                 d.Emoji,
-		ContentType:           d.ContentType,
-		Translations:          d.Translations,
-		GitHubSync:            d.GitHubSync,
-		LastSummaryContentKey: d.LastSummaryContentKey,
-		LastSummaryRequestID:  d.LastSummaryRequestID,
-		LastVectorContentKey:  d.LastVectorContentKey,
-		LastVectorRequestID:   d.LastVectorRequestID,
-	})
+var _ driver.Valuer = NodeMeta{}
+
+func (d NodeMeta) Value() (driver.Value, error) {
+	return json.Marshal(nodeMetaFields(d))
 }
 
 func (d *NodeMeta) Scan(value any) error {
@@ -192,17 +184,18 @@ func (d *NodeMeta) Scan(value any) error {
 }
 
 type CreateNodeReq struct {
-	KBID        string   `json:"kb_id" validate:"required"`
-	NavId       string   `json:"nav_id" validate:"required"`
-	ParentID    string   `json:"parent_id"`
-	Type        NodeType `json:"type" validate:"required,oneof=1 2"`
-	Name        string   `json:"name" validate:"required"`
-	Content     string   `json:"content"`
-	Emoji       string   `json:"emoji"`
-	Summary     *string  `json:"summary"`
-	ContentType *string  `json:"content_type"`
-	MaxNode     int      `json:"-"`
-	Position    *float64 `json:"position"`
+	KBID        string          `json:"kb_id" validate:"required"`
+	NavId       string          `json:"nav_id" validate:"required"`
+	ParentID    string          `json:"parent_id"`
+	Type        NodeType        `json:"type" validate:"required,oneof=1 2"`
+	Name        string          `json:"name" validate:"required"`
+	Content     string          `json:"content"`
+	Emoji       string          `json:"emoji"`
+	Summary     *string         `json:"summary"`
+	ContentType *string         `json:"content_type"`
+	GitHubSync  *NodeGitHubSync `json:"-"`
+	MaxNode     int             `json:"-"`
+	Position    *float64        `json:"position"`
 }
 
 type GetNodeListReq struct {
@@ -292,16 +285,17 @@ type NodeActionReq struct {
 }
 
 type UpdateNodeReq struct {
-	ID          string   `json:"id" validate:"required"`
-	KBID        string   `json:"kb_id" validate:"required"`
-	Name        *string  `json:"name"`
-	Content     *string  `json:"content"`
-	Emoji       *string  `json:"emoji"`
-	Summary     *string  `json:"summary"`
-	Position    *float64 `json:"position"`
-	ContentType *string  `json:"content_type"`
-	NavId       *string  `json:"nav_id"`
-	ParentID    *string  `json:"parent_id,omitempty"`
+	ID          string          `json:"id" validate:"required"`
+	KBID        string          `json:"kb_id" validate:"required"`
+	Name        *string         `json:"name"`
+	Content     *string         `json:"content"`
+	Emoji       *string         `json:"emoji"`
+	Summary     *string         `json:"summary"`
+	Position    *float64        `json:"position"`
+	ContentType *string         `json:"content_type"`
+	NavId       *string         `json:"nav_id"`
+	ParentID    *string         `json:"parent_id,omitempty"`
+	GitHubSync  *NodeGitHubSync `json:"-"`
 }
 
 type ShareNodeListItemResp struct {

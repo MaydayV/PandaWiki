@@ -160,18 +160,19 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		lockToken := uuid.NewString()
 		acquired, lockErr := u.cache.AcquireLockWithTTL(ctx, lockKey, lockToken, githubSyncLockTTL)
 		if lockErr != nil {
-			u.logger.Warn("acquire github sync distributed lock failed", log.String("kb_id", cfg.KBID), log.Error(lockErr))
-		} else if !acquired {
-			return nil, fmt.Errorf("sync already running for this kb")
-		} else {
-			defer func() {
-				releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				if err := u.cache.ReleaseLockWithToken(releaseCtx, lockKey, lockToken); err != nil {
-					u.logger.Warn("release github sync distributed lock failed", log.String("kb_id", cfg.KBID), log.Error(err))
-				}
-			}()
+			// 分布式锁异常属不确定态：fail closed 立即中止并报可重试错误，绝不无锁并发写入。
+			return nil, fmt.Errorf("acquire github sync distributed lock failed (retryable): %w", lockErr)
 		}
+		if !acquired {
+			return nil, fmt.Errorf("sync already running for this kb")
+		}
+		defer func() {
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if err := u.cache.ReleaseLockWithToken(releaseCtx, lockKey, lockToken); err != nil {
+				u.logger.Warn("release github sync distributed lock failed", log.String("kb_id", cfg.KBID), log.Error(err))
+			}
+		}()
 	}
 
 	start := time.Now()
@@ -265,14 +266,13 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 				ParentID: parentID,
 				Type:     domain.NodeTypeFolder,
 				Name:     seg,
+				GitHubSync: &domain.NodeGitHubSync{
+					Repo: cfg.Repo,
+					Path: folderKey,
+				},
 			}, "github_sync")
 			if err != nil {
 				return "", fmt.Errorf("create folder %q failed: %w", cur, err)
-			}
-			if err := u.nodeRepo.UpdateNodeGitHubSync(ctx, cfg.KBID, nodeID, &domain.NodeGitHubSync{
-				Repo: cfg.Repo, Path: folderKey,
-			}); err != nil {
-				return "", err
 			}
 			syncedByPath[folderKey] = pgrepo.GitHubSyncedNode{ID: nodeID, NavId: navID, ParentID: parentID, Path: folderKey, Type: int(domain.NodeTypeFolder)}
 			changedNodeIDs = append(changedNodeIDs, nodeID)
@@ -304,9 +304,8 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		}
 	}
 
-	// 5. 孤儿删除（git 为唯一真源，且开关开启时）
+	// 5. 孤儿删除（git 为唯一真源，且开关开启时）：删除与 PG rag_jobs 清理同事务落盘
 	if cfg.DeleteOrphans {
-		deletedDocIDs := make([]string, 0)
 		for p, n := range syncedByPath {
 			if strings.HasPrefix(p, "folder:") || n.Type != int(domain.NodeTypeDocument) {
 				continue
@@ -314,28 +313,13 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 			if _, ok := currentPaths[p]; ok {
 				continue
 			}
-			docIDs, err := u.nodeRepo.Delete(ctx, cfg.KBID, []string{n.ID})
-			if err != nil {
+			if _, err := u.nodeRepo.DeleteAndEnqueueRagDelete(ctx, cfg.KBID, []string{n.ID}); err != nil {
 				result.Failed++
 				result.Errors = append(result.Errors, fmt.Sprintf("delete %s: %v", p, err))
 				continue
 			}
-			deletedDocIDs = append(deletedDocIDs, docIDs...)
 			result.Deleted++
 			delete(syncedByPath, p)
-		}
-		if len(deletedDocIDs) > 0 {
-			delReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(deletedDocIDs))
-			for _, docID := range deletedDocIDs {
-				delReqs = append(delReqs, &domain.NodeReleaseVectorRequest{
-					KBID:   cfg.KBID,
-					DocID:  docID,
-					Action: "delete",
-				})
-			}
-			if err := u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, delReqs); err != nil {
-				u.logger.Error("enqueue vector delete after sync failed", log.Error(err))
-			}
 		}
 	}
 
@@ -468,7 +452,7 @@ func (u *GitHubSyncUsecase) syncOneFile(
 	}
 
 	if hasExisting && existing.Type == int(domain.NodeTypeDocument) {
-		// 更新（包含栏目/父目录/排序/content_type）
+		// 更新（包含栏目/父目录/排序/content_type/github_sync，单事务落盘）
 		if err := u.nodeRepo.UpdateNodeContent(ctx, &domain.UpdateNodeReq{
 			ID:          existing.ID,
 			KBID:        cfg.KBID,
@@ -479,11 +463,9 @@ func (u *GitHubSyncUsecase) syncOneFile(
 			Emoji:       &doc.FrontMatter.Emoji,
 			ContentType: &contentType,
 			Position:    doc.FrontMatter.Order,
+			GitHubSync:  syncInfo,
 		}, "github_sync"); err != nil {
 			return "", false, fmt.Errorf("update node failed: %w", err)
-		}
-		if err := u.nodeRepo.UpdateNodeGitHubSync(ctx, cfg.KBID, existing.ID, syncInfo); err != nil {
-			return "", false, err
 		}
 		syncedByPath[mdPath] = pgrepo.GitHubSyncedNode{
 			ID:       existing.ID,
@@ -497,7 +479,7 @@ func (u *GitHubSyncUsecase) syncOneFile(
 		return existing.ID, true, nil
 	}
 
-	// 创建
+	// 创建（节点与 github_sync 映射同事务落盘）
 	nodeID, err := u.nodeRepo.Create(ctx, &domain.CreateNodeReq{
 		KBID:        cfg.KBID,
 		NavId:       navID,
@@ -508,12 +490,10 @@ func (u *GitHubSyncUsecase) syncOneFile(
 		Emoji:       doc.FrontMatter.Emoji,
 		ContentType: &contentType,
 		Position:    doc.FrontMatter.Order,
+		GitHubSync:  syncInfo,
 	}, "github_sync")
 	if err != nil {
 		return "", false, fmt.Errorf("create node failed: %w", err)
-	}
-	if err := u.nodeRepo.UpdateNodeGitHubSync(ctx, cfg.KBID, nodeID, syncInfo); err != nil {
-		return "", false, err
 	}
 	syncedByPath[mdPath] = pgrepo.GitHubSyncedNode{
 		ID:       nodeID,

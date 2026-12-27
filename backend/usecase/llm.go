@@ -169,6 +169,7 @@ func (u *LLMUsecase) ChatWithAgent(
 	if err != nil {
 		return fmt.Errorf("stream failed: %w", err)
 	}
+	defer resp.Close()
 	firstReasoning := false
 	firstData := false
 

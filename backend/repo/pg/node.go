@@ -22,6 +22,7 @@ import (
 	"github.com/chaitin/panda-wiki/domain"
 	"github.com/chaitin/panda-wiki/log"
 	"github.com/chaitin/panda-wiki/store/pg"
+	"github.com/chaitin/panda-wiki/utils"
 )
 
 type NodeRepository struct {
@@ -73,7 +74,10 @@ func (r *NodeRepository) Create(ctx context.Context, req *domain.CreateNodeReq, 
 		}
 
 		now := time.Now()
-		meta := domain.NodeMeta{Emoji: req.Emoji}
+		meta := domain.NodeMeta{
+			Emoji:      req.Emoji,
+			GitHubSync: req.GitHubSync,
+		}
 		if req.Summary != nil {
 			meta.Summary = *req.Summary
 		}
@@ -153,15 +157,30 @@ func (r *NodeRepository) GetLatestNodeReleaseByNodeIDs(ctx context.Context, kbID
 	return nodeReleases, nil
 }
 
+// ListLatestPublishedNodeReleasesByKB 枚举知识库最新一次 KB 发布快照中的全部文档 release，
+// 避免按 nodes.status = Published 过滤时漏掉“已上线但有未发布草稿”的文档。
 func (r *NodeRepository) ListLatestPublishedNodeReleasesByKB(ctx context.Context, kbID string) ([]*domain.NodeRelease, error) {
+	var kbRelease domain.KBRelease
+	if err := r.db.WithContext(ctx).
+		Model(&domain.KBRelease{}).
+		Where("kb_id = ?", kbID).
+		Order("created_at DESC, id DESC").
+		First(&kbRelease).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
 	var nodeReleases []*domain.NodeRelease
 	err := r.db.WithContext(ctx).
-		Table("node_releases").
-		Select("DISTINCT ON (node_releases.node_id) node_releases.id, node_releases.node_id, node_releases.kb_id, node_releases.doc_id, node_releases.type").
-		Joins("JOIN nodes ON nodes.id = node_releases.node_id").
-		Where("node_releases.kb_id = ?", kbID).
-		Where("nodes.status = ?", domain.NodeStatusPublished).
-		Order("node_releases.node_id, node_releases.updated_at DESC").
+		Table("kb_release_node_releases AS krnr").
+		Select("node_releases.id, node_releases.node_id, node_releases.kb_id, node_releases.doc_id, node_releases.type").
+		Joins("JOIN node_releases ON node_releases.id = krnr.node_release_id").
+		Joins("JOIN nodes ON nodes.id = krnr.node_id").
+		Where("krnr.kb_id = ?", kbID).
+		Where("krnr.release_id = ?", kbRelease.ID).
+		Order("node_releases.node_id").
 		Find(&nodeReleases).Error
 	if err != nil {
 		return nil, err
@@ -245,7 +264,7 @@ func (r *NodeRepository) UpdateNodeContent(ctx context.Context, req *domain.Upda
 		}
 
 		// Handle multiple meta field updates
-		if req.Emoji != nil || req.Summary != nil || req.ContentType != nil {
+		if req.Emoji != nil || req.Summary != nil || req.ContentType != nil || req.GitHubSync != nil {
 			metaExpr := "meta"
 			var args []any
 			metaUpdated := false
@@ -274,6 +293,16 @@ func (r *NodeRepository) UpdateNodeContent(ctx context.Context, req *domain.Upda
 					args = append(args, *req.ContentType) // Second parameter for content_type
 					metaUpdated = true
 				}
+			}
+
+			if req.GitHubSync != nil {
+				syncBytes, marshalErr := json.Marshal(req.GitHubSync)
+				if marshalErr != nil {
+					return fmt.Errorf("marshal github_sync meta failed: %w", marshalErr)
+				}
+				metaExpr = "jsonb_set(" + metaExpr + ", '{github_sync}', ?::jsonb, true)"
+				args = append(args, string(syncBytes))
+				metaUpdated = true
 			}
 
 			if metaUpdated {
@@ -319,6 +348,16 @@ func (r *NodeRepository) GetByID(ctx context.Context, id, kbId string) (*v1.Node
 }
 
 func (r *NodeRepository) Delete(ctx context.Context, kbID string, ids []string) ([]string, error) {
+	return r.deleteNodes(ctx, kbID, ids, false)
+}
+
+// DeleteAndEnqueueRagDelete 在同一数据库事务中删除节点、备份/删除 release 并直接写入 PG rag_jobs
+// 删除任务，避免崩溃或内存丢失导致向量库残留僵尸分片。
+func (r *NodeRepository) DeleteAndEnqueueRagDelete(ctx context.Context, kbID string, ids []string) ([]string, error) {
+	return r.deleteNodes(ctx, kbID, ids, true)
+}
+
+func (r *NodeRepository) deleteNodes(ctx context.Context, kbID string, ids []string, enqueueRagDelete bool) ([]string, error) {
 	docIDs := make([]string, 0)
 	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// recursively collect all child node IDs
@@ -355,11 +394,27 @@ func (r *NodeRepository) Delete(ctx context.Context, kbID string, ids []string) 
 				docIDs = append(docIDs, nodeRelease.DocID)
 			}
 		}
+		docIDs = lo.Uniq(docIDs)
+		if enqueueRagDelete && len(docIDs) > 0 {
+			requestID := uuid.NewString()
+			delReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(docIDs))
+			for _, docID := range docIDs {
+				delReqs = append(delReqs, &domain.NodeReleaseVectorRequest{
+					KBID:      kbID,
+					DocID:     docID,
+					Action:    "delete",
+					RequestID: requestID,
+				})
+			}
+			if err := EnqueueRagJobsTx(tx, delReqs); err != nil {
+				return err
+			}
+		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	return lo.Uniq(docIDs), nil
+	return docIDs, nil
 }
 
 func (r *NodeRepository) backupNodeReleasesTx(tx *gorm.DB, nodeIDs []string) error {
@@ -1193,14 +1248,23 @@ func (r *NodeRepository) TraverseNodesByCursor(ctx context.Context, callback fun
 
 // CreateNodeReleases create node releases
 func (r *NodeRepository) CreateNodeReleases(ctx context.Context, kbID, userId string, nodeIDs []string) ([]string, error) {
+	return r.createNodeReleases(ctx, kbID, userId, nodeIDs, false)
+}
+
+// CreateNodeReleasesAndEnqueueRagJobs 在同一 PG 事务中完成节点发布、写 release/audit 并入队 rag_jobs，
+// 避免节点已标记 Published 但 rag_jobs 未入队的割裂状态。
+func (r *NodeRepository) CreateNodeReleasesAndEnqueueRagJobs(ctx context.Context, kbID, userId string, nodeIDs []string) ([]string, error) {
+	return r.createNodeReleases(ctx, kbID, userId, nodeIDs, true)
+}
+
+func (r *NodeRepository) createNodeReleases(ctx context.Context, kbID, userId string, nodeIDs []string, enqueueRagJobs bool) ([]string, error) {
 	releaseIDs := make([]string, 0)
 	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// update node status to published and return node ids
 		var updatedNodes []*domain.Node
 		if err := tx.Model(&domain.Node{}).
 			Where("kb_id = ?", kbID).
 			Where("id IN ?", nodeIDs).
-			Update("status", domain.NodeStatusPublished).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
 			Find(&updatedNodes).Error; err != nil {
 			return err
 		}
@@ -1208,10 +1272,17 @@ func (r *NodeRepository) CreateNodeReleases(ctx context.Context, kbID, userId st
 			return nil
 		}
 
-		previousReleaseByNodeID := make(map[string]string)
 		nodeIDList := lo.Map(updatedNodes, func(node *domain.Node, _ int) string {
 			return node.ID
 		})
+		if err := tx.Model(&domain.Node{}).
+			Where("kb_id = ?", kbID).
+			Where("id IN ?", nodeIDList).
+			Update("status", domain.NodeStatusPublished).Error; err != nil {
+			return err
+		}
+
+		previousReleaseByNodeID := make(map[string]string)
 		var previousReleases []*domain.NodeRelease
 		if err := tx.Model(&domain.NodeRelease{}).
 			Select("DISTINCT ON (node_id) id, node_id").
@@ -1283,11 +1354,75 @@ func (r *NodeRepository) CreateNodeReleases(ctx context.Context, kbID, userId st
 		if err := tx.CreateInBatches(nodeReleaseAudits, 100).Error; err != nil {
 			return err
 		}
+		if enqueueRagJobs && len(releaseIDs) > 0 {
+			requestID := uuid.NewString()
+			ragReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(releaseIDs))
+			for _, releaseID := range releaseIDs {
+				ragReqs = append(ragReqs, &domain.NodeReleaseVectorRequest{
+					KBID:          kbID,
+					NodeReleaseID: releaseID,
+					Action:        "upsert",
+					RequestID:     requestID,
+				})
+			}
+			if err := EnqueueRagJobsTx(tx, ragReqs); err != nil {
+				return err
+			}
+		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
 	return releaseIDs, nil
+}
+
+// CleanupOldNodeDocIDs 在同一事务内锁定旧版本 release、执行向量清理回调 deleteFn，
+// 仅在清理成功后才清空这些 release 的 doc_id，防止删向量失败导致旧 doc_id 丢失无法重试。
+func (r *NodeRepository) CleanupOldNodeDocIDs(
+	ctx context.Context,
+	nodeReleaseID, nodeID string,
+	deleteFn func(tx *gorm.DB, docIDs []string) error,
+) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		type oldReleaseRow struct {
+			ID    string `gorm:"column:id"`
+			DocID string `gorm:"column:doc_id"`
+		}
+		var rows []oldReleaseRow
+		if err := tx.Model(&domain.NodeRelease{}).
+			Where("node_id = ?", nodeID).
+			Where("id != ?", nodeReleaseID).
+			Where("updated_at <= (SELECT updated_at FROM node_releases WHERE id = ?)", nodeReleaseID).
+			Where("doc_id != ''").
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id, doc_id").
+			Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+
+		oldReleaseIDs := make([]string, 0, len(rows))
+		docIDs := make([]string, 0, len(rows))
+		for _, row := range rows {
+			oldReleaseIDs = append(oldReleaseIDs, row.ID)
+			if row.DocID != "" {
+				docIDs = append(docIDs, row.DocID)
+			}
+		}
+		docIDs = lo.Uniq(docIDs)
+		if len(docIDs) > 0 && deleteFn != nil {
+			if err := deleteFn(tx, docIDs); err != nil {
+				return err
+			}
+		}
+
+		return tx.Model(&domain.NodeRelease{}).
+			Where("id IN ?", oldReleaseIDs).
+			Omit("updated_at").
+			Update("doc_id", "").Error
+	})
 }
 
 func (r *NodeRepository) GetOldNodeDocIDsByNodeID(ctx context.Context, nodeReleaseID, nodeID string) ([]string, error) {
@@ -1744,16 +1879,17 @@ func (r *NodeRepository) ValidateNodesBelongToKB(ctx context.Context, kbID strin
 }
 
 // RevertNodeReleases 补偿发布流程：CreateKBRelease 失败时回退 CreateNodeReleases
-// 已提交的结果（节点状态回 Unreleased、删除 release 记录与 audit），
-// 避免"节点显示已发布却不在任何 KB release"的中间态
+// 已提交的结果。回退前先锁节点行并校验最新 release 归属本轮，仅回退归属本轮的节点，
+// 且按是否仍有历史 release 恢复为 Draft（曾发布）或 Unreleased（首次发布），绝不一刀切改 Unreleased。
 func (r *NodeRepository) RevertNodeReleases(ctx context.Context, kbID string, releaseIDs []string) error {
 	if len(releaseIDs) == 0 {
 		return nil
 	}
+	releaseSet := make(map[string]struct{}, len(releaseIDs))
+	for _, id := range releaseIDs {
+		releaseSet[id] = struct{}{}
+	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// node_release_audits 无 release 关联列（按 node_id+action 记录），
-		// 不随补偿删除——audit 保留"发布后又回退"的痕迹，语义可接受
-		// 先取 release → node_id 映射（删除后查不到），仅回退仍为 Published 的节点
 		var nodeIDs []string
 		if err := tx.Model(&domain.NodeRelease{}).
 			Where("kb_id = ? AND id IN (?)", kbID, releaseIDs).
@@ -1761,34 +1897,189 @@ func (r *NodeRepository) RevertNodeReleases(ctx context.Context, kbID string, re
 			Pluck("node_id", &nodeIDs).Error; err != nil {
 			return fmt.Errorf("query release node ids failed: %w", err)
 		}
+		if len(nodeIDs) == 0 {
+			return nil
+		}
+
+		// 锁定涉及的节点行，防止并发发布或编辑交错。
+		var lockedNodes []domain.Node
+		if err := tx.Model(&domain.Node{}).
+			Where("kb_id = ? AND id IN (?)", kbID, nodeIDs).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Find(&lockedNodes).Error; err != nil {
+			return fmt.Errorf("lock nodes for revert failed: %w", err)
+		}
+
+		// 检查每个节点当前的最新 release：若已被并发新发布覆盖，则不再回退其状态。
+		type latestReleaseRow struct {
+			NodeID string `gorm:"column:node_id"`
+			ID     string `gorm:"column:id"`
+		}
+		var latestRows []latestReleaseRow
+		if err := tx.Model(&domain.NodeRelease{}).
+			Select("DISTINCT ON (node_id) node_id, id").
+			Where("kb_id = ? AND node_id IN (?)", kbID, nodeIDs).
+			Order("node_id, updated_at DESC, id DESC").
+			Find(&latestRows).Error; err != nil {
+			return fmt.Errorf("query latest node releases failed: %w", err)
+		}
+		ownedByThisBatch := make(map[string]bool, len(latestRows))
+		for _, row := range latestRows {
+			if _, ok := releaseSet[row.ID]; ok {
+				ownedByThisBatch[row.NodeID] = true
+			}
+		}
+
 		if err := tx.Model(&domain.NodeRelease{}).
 			Where("kb_id = ? AND id IN (?)", kbID, releaseIDs).
 			Delete(&domain.NodeRelease{}).Error; err != nil {
 			return fmt.Errorf("delete node releases failed: %w", err)
 		}
-		if len(nodeIDs) > 0 {
+
+		// 查询删除本轮 release 后仍残留历史 release 的节点：这类节点之前发布过，应恢复为 Draft。
+		var remainingNodeIDs []string
+		if err := tx.Model(&domain.NodeRelease{}).
+			Where("kb_id = ? AND node_id IN (?)", kbID, nodeIDs).
+			Distinct().
+			Pluck("node_id", &remainingNodeIDs).Error; err != nil {
+			return fmt.Errorf("query remaining node releases failed: %w", err)
+		}
+		hasOlderRelease := make(map[string]bool, len(remainingNodeIDs))
+		for _, id := range remainingNodeIDs {
+			hasOlderRelease[id] = true
+		}
+
+		toDraft := make([]string, 0)
+		toUnreleased := make([]string, 0)
+		for _, node := range lockedNodes {
+			if !ownedByThisBatch[node.ID] || node.Status != domain.NodeStatusPublished {
+				continue
+			}
+			if hasOlderRelease[node.ID] {
+				toDraft = append(toDraft, node.ID)
+			} else {
+				toUnreleased = append(toUnreleased, node.ID)
+			}
+		}
+		if len(toDraft) > 0 {
 			if err := tx.Model(&domain.Node{}).
-				Where("kb_id = ? AND status = ? AND id IN (?)",
-					kbID, domain.NodeStatusPublished, nodeIDs).
+				Where("kb_id = ? AND id IN (?)", kbID, toDraft).
+				Update("status", domain.NodeStatusDraft).Error; err != nil {
+				return fmt.Errorf("revert node status to draft failed: %w", err)
+			}
+		}
+		if len(toUnreleased) > 0 {
+			if err := tx.Model(&domain.Node{}).
+				Where("kb_id = ? AND id IN (?)", kbID, toUnreleased).
 				Update("status", domain.NodeStatusUnreleased).Error; err != nil {
-				return fmt.Errorf("revert node status failed: %w", err)
+				return fmt.Errorf("revert node status to unreleased failed: %w", err)
 			}
 		}
 		return nil
 	})
 }
 
+// MergeNodeTranslations 在短事务中锁行重读最新节点及 meta，仅合并本轮新生成的译文语言，
+// 不覆盖并发保存的其他语种、人工摘要或 github_sync 等内部字段；若更新 0 行则返回错误。
+func (r *NodeRepository) MergeNodeTranslations(
+	ctx context.Context,
+	kbID, nodeID, userID string,
+	newTranslations map[string]domain.NodeTranslationContent,
+	overwrite bool,
+) (domain.NodeMeta, domain.NodeStatus, []string, error) {
+	var mergedMeta domain.NodeMeta
+	var finalStatus domain.NodeStatus
+	var appliedLanguages []string
+
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current domain.Node
+		if err := tx.Model(&domain.Node{}).
+			Where("id = ? AND kb_id = ?", nodeID, kbID).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&current).Error; err != nil {
+			return err
+		}
+
+		normalized := make(map[string]domain.NodeTranslationContent, len(current.Meta.Translations)+len(newTranslations))
+		for lang, tr := range current.Meta.Translations {
+			code := utils.NormalizeLanguageCode(lang)
+			if code == "" {
+				continue
+			}
+			normalized[code] = tr
+		}
+
+		appliedLanguages = make([]string, 0, len(newTranslations))
+		for lang, tr := range newTranslations {
+			code := utils.NormalizeLanguageCode(lang)
+			if code == "" {
+				continue
+			}
+			if !overwrite {
+				if existing, ok := normalized[code]; ok &&
+					(strings.TrimSpace(existing.Name) != "" || strings.TrimSpace(existing.Content) != "" || strings.TrimSpace(existing.Summary) != "") {
+					continue
+				}
+			}
+			normalized[code] = tr
+			appliedLanguages = append(appliedLanguages, code)
+		}
+
+		mergedMeta = current.Meta
+		mergedMeta.Translations = normalized
+		finalStatus = current.Status
+
+		if len(appliedLanguages) == 0 {
+			return nil
+		}
+
+		updateMap := map[string]any{
+			"meta":      mergedMeta,
+			"editor_id": userID,
+		}
+		if current.Status != domain.NodeStatusUnreleased {
+			updateMap["status"] = domain.NodeStatusDraft
+			updateMap["edit_time"] = time.Now()
+			finalStatus = domain.NodeStatusDraft
+		}
+
+		result := tx.Model(&domain.Node{}).
+			Where("id = ? AND kb_id = ?", nodeID, kbID).
+			Updates(updateMap)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.NodeMeta{}, 0, nil, err
+	}
+	return mergedMeta, finalStatus, appliedLanguages, nil
+}
+
 // UpdateNodeGitHubSync 更新节点的 github_sync 幂等映射（读-改-写 meta）
 func (r *NodeRepository) UpdateNodeGitHubSync(ctx context.Context, kbID, nodeID string, sync *domain.NodeGitHubSync) error {
-	node, err := r.GetNodeByID(ctx, nodeID)
-	if err != nil {
-		return fmt.Errorf("get node for sync meta failed: %w", err)
-	}
-	if node.KBID != kbID {
-		return domain.ErrPermissionDenied
-	}
-	node.Meta.GitHubSync = sync
-	return r.db.WithContext(ctx).Model(&domain.Node{}).
-		Where("id = ? AND kb_id = ?", nodeID, kbID).
-		Update("meta", node.Meta).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var node domain.Node
+		if err := tx.Model(&domain.Node{}).
+			Where("id = ? AND kb_id = ?", nodeID, kbID).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&node).Error; err != nil {
+			return fmt.Errorf("get node for sync meta failed: %w", err)
+		}
+		node.Meta.GitHubSync = sync
+		result := tx.Model(&domain.Node{}).
+			Where("id = ? AND kb_id = ?", nodeID, kbID).
+			Update("meta", node.Meta)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
 }

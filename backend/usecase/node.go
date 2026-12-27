@@ -1198,6 +1198,7 @@ func (u *NodeUsecase) AutoTranslateNode(ctx context.Context, req *v1.NodeAutoTra
 
 	translatedLanguages := make([]string, 0, len(targetLanguages))
 	skippedLanguages := make([]string, 0)
+	newTranslations := make(map[string]domain.NodeTranslationContent, len(targetLanguages))
 	for _, targetLanguage := range targetLanguages {
 		if explicitSource != "" {
 			if targetLanguage == explicitSource {
@@ -1231,64 +1232,62 @@ func (u *NodeUsecase) AutoTranslateNode(ctx context.Context, req *v1.NodeAutoTra
 		if err != nil {
 			return nil, fmt.Errorf("translate node to %s failed: %w", targetLanguage, err)
 		}
-		normalizedTranslations[targetLanguage] = *translated
+		newTranslations[targetLanguage] = *translated
 		translatedLanguages = append(translatedLanguages, targetLanguage)
 	}
 
-	published := false
-	if len(translatedLanguages) > 0 {
-		node.Meta.Translations = normalizedTranslations
-		updateMap := map[string]any{
-			"meta":      node.Meta,
-			"editor_id": userID,
-		}
-		if node.Status != domain.NodeStatusUnreleased {
-			updateMap["status"] = domain.NodeStatusDraft
-			updateMap["edit_time"] = time.Now()
-		}
-		if err := u.nodeRepo.UpdateNodeByKbID(ctx, req.NodeID, req.KBID, updateMap); err != nil {
+	latestMeta := node.Meta
+	latestStatus := node.Status
+	if len(newTranslations) > 0 {
+		// LLM 耗时期间节点 meta 可能被并发修改：在短事务中锁行重读并仅合并本轮新译文。
+		var applied []string
+		latestMeta, latestStatus, applied, err = u.nodeRepo.MergeNodeTranslations(
+			ctx,
+			req.KBID,
+			req.NodeID,
+			userID,
+			newTranslations,
+			req.Overwrite,
+		)
+		if err != nil {
 			return nil, err
 		}
+		translatedLanguages = applied
+	}
 
-		if req.PublishToLatestRelease {
-			releaseIDs, err := u.nodeRepo.CreateNodeReleases(ctx, req.KBID, userID, []string{req.NodeID})
-			if err != nil {
-				return nil, fmt.Errorf("create node release failed: %w", err)
-			}
-			if len(releaseIDs) > 0 {
-				nodeContentVectorRequests := make([]*domain.NodeReleaseVectorRequest, 0, len(releaseIDs))
-				for _, releaseID := range releaseIDs {
-					nodeContentVectorRequests = append(nodeContentVectorRequests, &domain.NodeReleaseVectorRequest{
-						KBID:          req.KBID,
-						NodeReleaseID: releaseID,
-						Action:        "upsert",
-					})
-				}
-				if err := u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, nodeContentVectorRequests); err != nil {
-					return nil, err
-				}
-			}
-
-			release := &domain.KBRelease{
-				ID:          uuid.New().String(),
-				KBID:        req.KBID,
-				Tag:         fmt.Sprintf("auto-translation-%s", time.Now().Format("20060102150405")),
-				Message:     fmt.Sprintf("Auto publish translated content for node %s", req.NodeID),
-				PublisherId: userID,
-				CreatedAt:   time.Now(),
-			}
-			if err := u.kbRepo.CreateKBRelease(ctx, release); err != nil {
-				return nil, fmt.Errorf("create kb release failed: %w", err)
-			}
-			published = true
+	// 若译文此前已落库但上次发布失败（节点处于 Draft/Unreleased），重试时即使
+	// len(translatedLanguages)==0 也继续执行发布，避免永久卡在未发布态。
+	published := false
+	if req.PublishToLatestRelease && (len(translatedLanguages) > 0 || latestStatus != domain.NodeStatusPublished) {
+		releaseIDs, err := u.nodeRepo.CreateNodeReleasesAndEnqueueRagJobs(ctx, req.KBID, userID, []string{req.NodeID})
+		if err != nil {
+			return nil, fmt.Errorf("create node release failed: %w", err)
 		}
+
+		release := &domain.KBRelease{
+			ID:          uuid.New().String(),
+			KBID:        req.KBID,
+			Tag:         fmt.Sprintf("auto-translation-%s", time.Now().Format("20060102150405")),
+			Message:     fmt.Sprintf("Auto publish translated content for node %s", req.NodeID),
+			PublisherId: userID,
+			CreatedAt:   time.Now(),
+		}
+		if err := u.kbRepo.CreateKBRelease(ctx, release); err != nil {
+			if len(releaseIDs) > 0 {
+				if revertErr := u.nodeRepo.RevertNodeReleases(ctx, req.KBID, releaseIDs); revertErr != nil {
+					return nil, fmt.Errorf("create kb release failed: %w (compensation also failed: %w)", err, revertErr)
+				}
+			}
+			return nil, fmt.Errorf("create kb release failed: %w", err)
+		}
+		published = true
 	}
 
 	return &v1.NodeAutoTranslateResp{
 		NodeID:              req.NodeID,
 		TranslatedLanguages: translatedLanguages,
 		SkippedLanguages:    skippedLanguages,
-		AvailableLanguages:  u.collectAvailableLanguages(node.Meta, defaultLanguage, supportedLanguages),
+		AvailableLanguages:  u.collectAvailableLanguages(latestMeta, defaultLanguage, supportedLanguages),
 		Published:           published,
 	}, nil
 }

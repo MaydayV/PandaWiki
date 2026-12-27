@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -18,6 +19,15 @@ import (
 	"github.com/chaitin/panda-wiki/domain"
 	"github.com/chaitin/panda-wiki/log"
 	"github.com/chaitin/panda-wiki/repo/pg"
+)
+
+// maxNonMultipartBodyProbeBytes 限制非 multipart 请求在鉴权阶段读入内存的最大 JSON 体积（32 MiB）：
+// 足够容纳单篇超大 Markdown/HTML 正文保存，同时避免全局 1000M BodyLimit 被恶意大 JSON 瞬间打爆内存。
+const maxNonMultipartBodyProbeBytes = 32 << 20
+
+var (
+	ErrRequestBodyTooLarge = errors.New("request body exceeds maximum allowed size")
+	ErrConflictingKBID     = errors.New("conflicting kb_id between query and body")
 )
 
 type JWTMiddleware struct {
@@ -156,7 +166,25 @@ func (m *JWTMiddleware) ValidateKBUserPerm(perm consts.UserKBPermission) echo.Mi
 				})
 			}
 
-			kbId, _ := GetKbID(c)
+			kbId, err := GetKbID(c)
+			if err != nil {
+				if errors.Is(err, ErrRequestBodyTooLarge) {
+					return c.JSON(http.StatusRequestEntityTooLarge, domain.PWResponse{
+						Success: false,
+						Message: "Request body too large",
+					})
+				}
+				if errors.Is(err, ErrConflictingKBID) {
+					return c.JSON(http.StatusBadRequest, domain.PWResponse{
+						Success: false,
+						Message: "Conflicting kb_id in query and body",
+					})
+				}
+				return c.JSON(http.StatusBadRequest, domain.PWResponse{
+					Success: false,
+					Message: "Invalid request body",
+				})
+			}
 
 			if authInfo.IsToken {
 
@@ -265,9 +293,12 @@ func GetKbID(c echo.Context) (string, error) {
 			return c.FormValue("kb_id"), nil
 		}
 
-		bodyBytes, err := io.ReadAll(c.Request().Body)
+		bodyBytes, err := io.ReadAll(io.LimitReader(c.Request().Body, maxNonMultipartBodyProbeBytes+1))
 		if err != nil {
 			return "", err
+		}
+		if int64(len(bodyBytes)) > maxNonMultipartBodyProbeBytes {
+			return "", ErrRequestBodyTooLarge
 		}
 
 		c.Request().Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
@@ -278,13 +309,24 @@ func GetKbID(c echo.Context) (string, error) {
 			ID   string `json:"id"`
 			KbID string `json:"kb_id"`
 		}
+		var bodyKBID string
 		if err := json.Unmarshal(bodyBytes, &probe); err == nil {
 			if strings.Contains(c.Request().URL.Path, "knowledge_base") && probe.ID != "" {
-				return probe.ID, nil
+				bodyKBID = strings.TrimSpace(probe.ID)
+			} else if probe.KbID != "" {
+				bodyKBID = strings.TrimSpace(probe.KbID)
 			}
-			if probe.KbID != "" {
-				return probe.KbID, nil
-			}
+		}
+
+		queryKBID := strings.TrimSpace(c.QueryParam("kb_id"))
+		if bodyKBID != "" && queryKBID != "" && bodyKBID != queryKBID {
+			return "", ErrConflictingKBID
+		}
+		if bodyKBID != "" {
+			return bodyKBID, nil
+		}
+		if queryKBID != "" {
+			return queryKBID, nil
 		}
 		return "", nil
 	default:

@@ -2,9 +2,11 @@ package rag
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 
 	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
 	modelkitDomain "github.com/chaitin/ModelKit/v2/domain"
@@ -25,9 +27,10 @@ import (
 )
 
 const (
-	pgVectorTopK      = 30
-	pgVectorRetrieveK = 10
-	pgRewritePrompt   = "根据对话历史，将用户的最新问题改写为适合知识库检索的独立查询。只输出改写后的查询，不要解释。"
+	pgVectorTopK         = 30
+	pgVectorRetrieveK    = 10
+	pgEmbeddingBatchSize = 16
+	pgRewritePrompt      = "根据对话历史，将用户的最新问题改写为适合知识库检索的独立查询。只输出改写后的查询，不要解释。"
 )
 
 type ragChunkRow struct {
@@ -59,6 +62,11 @@ type PGRAG struct {
 	config          *config.Config
 	chunkTokenLimit int
 	embeddingDim    int
+
+	mu           sync.RWMutex
+	activeModels map[domain.ModelType]*domain.Model
+	// embedBatchFn overrides modelkit embedding calls in unit tests.
+	embedBatchFn func(ctx context.Context, model *domain.Model, texts []string) ([][]float32, error)
 }
 
 func NewPGRAG(config *config.Config, logger *log.Logger, db *storepg.DB, models ModelProvider) (*PGRAG, error) {
@@ -71,6 +79,7 @@ func NewPGRAG(config *config.Config, logger *log.Logger, db *storepg.DB, models 
 		config:          config,
 		chunkTokenLimit: config.RAG.PG.ChunkTokenLimit,
 		embeddingDim:    config.RAG.PG.EmbeddingDim,
+		activeModels:    make(map[domain.ModelType]*domain.Model),
 	}, nil
 }
 
@@ -83,10 +92,15 @@ func (s *PGRAG) DeleteKnowledgeBase(ctx context.Context, datasetID string) error
 }
 
 func (s *PGRAG) DeleteRecords(ctx context.Context, datasetID string, docIDs []string) error {
+	return s.DeleteRecordsTx(s.db.WithContext(ctx), datasetID, docIDs)
+}
+
+// DeleteRecordsTx deletes chunks within the caller-supplied GORM transaction.
+func (s *PGRAG) DeleteRecordsTx(tx *gorm.DB, datasetID string, docIDs []string) error {
 	if len(docIDs) == 0 {
 		return nil
 	}
-	return s.db.WithContext(ctx).
+	return tx.
 		Where("dataset_id = ? AND doc_id IN ?", datasetID, docIDs).
 		Delete(&ragChunkRow{}).Error
 }
@@ -117,13 +131,19 @@ func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (s
 		return "", fmt.Errorf("split markdown chunks failed: %w", err)
 	}
 	if len(chunks) == 0 {
-		chunks = []string{strings.TrimSpace(markdown)}
+		trimmed := strings.TrimSpace(markdown)
+		if trimmed == "" {
+			// Empty document: remove stale chunks if any.
+			if err := s.DeleteRecords(ctx, req.DatasetID, []string{req.DocID}); err != nil {
+				return "", err
+			}
+			return req.DocID, nil
+		}
+		chunks = []string{trimmed}
 	}
 
-	if err := s.DeleteRecords(ctx, req.DatasetID, []string{req.DocID}); err != nil {
-		return "", err
-	}
-
+	// Compute embeddings and validate dimensions outside the DB transaction so failures
+	// or dimension mismatches never delete existing indexed chunks.
 	embeddings, err := s.embedTexts(ctx, chunks)
 	if err != nil {
 		return "", err
@@ -153,8 +173,17 @@ func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (s
 		})
 	}
 
-	if err := s.db.WithContext(ctx).Create(&rows).Error; err != nil {
-		return "", fmt.Errorf("insert rag chunks failed: %w", err)
+	// Atomically swap old chunks for new chunks in one short transaction.
+	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := s.DeleteRecordsTx(tx, req.DatasetID, []string{req.DocID}); err != nil {
+			return err
+		}
+		if err := tx.Create(&rows).Error; err != nil {
+			return fmt.Errorf("insert rag chunks failed: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return "", err
 	}
 	return req.DocID, nil
 }
@@ -271,34 +300,153 @@ func (s *PGRAG) ListDocuments(ctx context.Context, datasetID string, documentIDs
 	return docs, nil
 }
 
+func (s *PGRAG) GetDefaultEmbeddingModel(ctx context.Context) (*domain.Model, error) {
+	s.mu.RLock()
+	active := s.activeModels[domain.ModelTypeEmbedding]
+	s.mu.RUnlock()
+	if active != nil {
+		cp := *active
+		return &cp, nil
+	}
+	if s.models == nil {
+		return nil, nil
+	}
+	model, err := s.models.GetModelByType(ctx, domain.ModelTypeEmbedding)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if model == nil {
+		return nil, nil
+	}
+	cp := *model
+	return &cp, nil
+}
+
+// ValidateEmbeddingDimension probes the target embedding model with a single short text
+// and verifies the returned vector dimension matches the rag_chunks vector column.
+func (s *PGRAG) ValidateEmbeddingDimension(ctx context.Context, model *domain.Model) error {
+	if model == nil {
+		return fmt.Errorf("embedding model is nil")
+	}
+	if s.embeddingDim <= 0 {
+		return nil
+	}
+	vecs, err := s.embedTextsWithModel(ctx, model, []string{"dimension check"})
+	if err != nil {
+		return fmt.Errorf("probe embedding model failed: %w", err)
+	}
+	if len(vecs) != 1 {
+		return fmt.Errorf("embedding probe returned %d vectors, want 1", len(vecs))
+	}
+	if _, err := toPgVector(vecs[0], s.embeddingDim); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (s *PGRAG) GetModelList(ctx context.Context) ([]*domain.Model, error) {
 	return nil, nil
 }
 
 func (s *PGRAG) AddModel(ctx context.Context, model *domain.Model) (string, error) {
+	if model == nil {
+		return "", nil
+	}
+	if err := s.UpsertModel(ctx, model); err != nil {
+		return "", err
+	}
 	return model.ID, nil
 }
 
 func (s *PGRAG) UpdateModel(ctx context.Context, model *domain.Model) error {
-	return nil
+	return s.UpsertModel(ctx, model)
 }
 
 func (s *PGRAG) UpsertModel(ctx context.Context, model *domain.Model) error {
+	if model == nil {
+		return nil
+	}
+	cp := *model
+	s.mu.Lock()
+	if s.activeModels == nil {
+		s.activeModels = make(map[domain.ModelType]*domain.Model)
+	}
+	s.activeModels[model.Type] = &cp
+	s.mu.Unlock()
 	return nil
 }
 
 func (s *PGRAG) DeleteModel(ctx context.Context, model *domain.Model) error {
+	if model == nil {
+		return nil
+	}
+	s.mu.Lock()
+	delete(s.activeModels, model.Type)
+	s.mu.Unlock()
 	return nil
+}
+
+func (s *PGRAG) resolveModel(ctx context.Context, modelType domain.ModelType) (*domain.Model, error) {
+	s.mu.RLock()
+	active := s.activeModels[modelType]
+	s.mu.RUnlock()
+	if active != nil {
+		cp := *active
+		return &cp, nil
+	}
+	if s.models == nil {
+		return nil, fmt.Errorf("model provider is not configured")
+	}
+	if modelType == domain.ModelTypeChat {
+		return s.models.GetChatModel(ctx)
+	}
+	return s.models.GetModelByType(ctx, modelType)
 }
 
 func (s *PGRAG) embedTexts(ctx context.Context, texts []string) ([][]float32, error) {
 	if len(texts) == 0 {
 		return nil, nil
 	}
-	model, err := s.models.GetModelByType(ctx, domain.ModelTypeEmbedding)
+	model, err := s.resolveModel(ctx, domain.ModelTypeEmbedding)
 	if err != nil {
 		return nil, fmt.Errorf("get embedding model failed: %w", err)
 	}
+	return s.embedTextsWithModel(ctx, model, texts)
+}
+
+func (s *PGRAG) embedTextsWithModel(ctx context.Context, model *domain.Model, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	out := make([][]float32, 0, len(texts))
+
+	if s.embedBatchFn != nil {
+		for start := 0; start < len(texts); start += pgEmbeddingBatchSize {
+			end := start + pgEmbeddingBatchSize
+			if end > len(texts) {
+				end = len(texts)
+			}
+			batch := texts[start:end]
+			vecs, err := s.embedBatchFn(ctx, model, batch)
+			if err != nil {
+				return nil, fmt.Errorf("embed texts failed: %w", err)
+			}
+			if len(vecs) != len(batch) {
+				return nil, fmt.Errorf("embedding count mismatch: got %d want %d", len(vecs), len(batch))
+			}
+			for _, v := range vecs {
+				if s.embeddingDim > 0 && len(v) != s.embeddingDim {
+					return nil, fmt.Errorf("embedding dimension mismatch: got %d want %d", len(v), s.embeddingDim)
+				}
+			}
+			out = append(out, vecs...)
+		}
+		return out, nil
+	}
+
 	modelkitModel, err := model.ToModelkitModel()
 	if err != nil {
 		return nil, err
@@ -307,21 +455,30 @@ func (s *PGRAG) embedTexts(ctx context.Context, texts []string) ([][]float32, er
 	if err != nil {
 		return nil, fmt.Errorf("get embedder failed: %w", err)
 	}
-	resp, err := s.modelkit.UseEmbedder(ctx, embedder, texts)
-	if err != nil {
-		return nil, fmt.Errorf("embed texts failed: %w", err)
-	}
-	if len(resp.Embeddings) != len(texts) {
-		return nil, fmt.Errorf("embedding count mismatch: got %d want %d", len(resp.Embeddings), len(texts))
-	}
 
-	out := make([][]float32, len(resp.Embeddings))
-	for i, item := range resp.Embeddings {
-		vec := make([]float32, len(item.Embedding))
-		for j, v := range item.Embedding {
-			vec[j] = float32(v)
+	for start := 0; start < len(texts); start += pgEmbeddingBatchSize {
+		end := start + pgEmbeddingBatchSize
+		if end > len(texts) {
+			end = len(texts)
 		}
-		out[i] = vec
+		batch := texts[start:end]
+		resp, err := s.modelkit.UseEmbedder(ctx, embedder, batch)
+		if err != nil {
+			return nil, fmt.Errorf("embed texts failed: %w", err)
+		}
+		if len(resp.Embeddings) != len(batch) {
+			return nil, fmt.Errorf("embedding count mismatch: got %d want %d", len(resp.Embeddings), len(batch))
+		}
+		for _, item := range resp.Embeddings {
+			if s.embeddingDim > 0 && len(item.Embedding) != s.embeddingDim {
+				return nil, fmt.Errorf("embedding dimension mismatch: got %d want %d", len(item.Embedding), s.embeddingDim)
+			}
+			vec := make([]float32, len(item.Embedding))
+			for j, v := range item.Embedding {
+				vec[j] = float32(v)
+			}
+			out = append(out, vec)
+		}
 	}
 	return out, nil
 }
