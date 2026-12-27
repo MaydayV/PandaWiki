@@ -17,7 +17,7 @@ PandaWiki 乘风版（Fly Version）是基于 [PandaWiki 开源项目](https://g
 
 | 项 | 说明 |
 | --- | --- |
-| 版本号 | `FV2.6.22.2111` |
+| 版本号 | `FV2.6.23.2111` |
 | 默认分支 | `main` |
 | 运行时 | Caddy + Postgres + Redis + API + App（含 `/health` 与 `/ready` 探活） |
 | RAG | `RAG_PROVIDER=pg`（pgvector + `pg_trgm` RRF 混合检索） |

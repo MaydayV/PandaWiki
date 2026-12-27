@@ -234,6 +234,13 @@ sudo docker compose up -d --force-recreate panda-wiki-api panda-wiki-consumer pa
 - 说明：
   - 乘风版坚持“借风而起，向远而行”，在功能迭代中优先保证线上稳定与可维护性。
 
+## 追加记录（2026-12-27，发布 FV2.6.23.2111）
+- 版本号：`FV2.6.23.2111`。
+- 调整范围：
+  - 安全与权限边界深度加固：移植上游 PR #1856、修复 JWT/KB/节点组 ACL 与存量空组检索漏洞、`tags` 显式 NULL、模型维度校验/失败恢复与 RAG 原子分片写入，并完成两轮异构红队（Codex + Grok 4.7）全部 45 项确证缺陷修复。
+  - 检索与多语言闭环：`RAG_PROVIDER=pg` 升级为 `pgvector` + `pg_trgm` RRF 混合检索；提升 RAG Job Worker 与 GitHub 同步并发吞吐；新增 Git Push 自动增量 AI 翻译与双语 RAG 隔离检索闭环。
+  - 运维与工程治理：新增 `/ready`（PG + Redis）真实探活端点、清理冗余 `blackfriday` 死依赖、统一 `goldmark` 与精简维护文档，同步更新全套默认发布版本号至 `FV2.6.23.2111`。
+
 ## 追加记录（2026-12-01，发布 FV2.6.22.2111）
 - 版本号：`FV2.6.22.2111`。
 - 调整范围：
