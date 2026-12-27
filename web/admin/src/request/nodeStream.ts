@@ -34,16 +34,20 @@ export const createNodeSummaryStream = (options?: {
     responseMode: 'sse-json',
     onOpen: options?.onOpen,
     onError: error => {
+      if (state.abortedByClient) {
+        return;
+      }
       state.receivedError = true;
       options?.onError?.(error);
     },
     onComplete: () => {
-      // 仅收到协议 done 事件才判成功；未收到 done 就 EOF 视为连接异常中断。
-      if (
-        !state.abortedByClient &&
-        !state.receivedError &&
-        !state.receivedDone
-      ) {
+      // 主动取消或已报错时不再派发 onComplete，避免旧订阅清理误关新请求 loading（F24）。
+      if (state.abortedByClient || state.receivedError) {
+        return;
+      }
+      // 仅收到协议 done 事件才判成功；未收到 done 就 EOF 视为连接异常中断（F15）。
+      if (!state.receivedDone) {
+        state.receivedError = true;
         options?.onError?.(
           new Error('摘要生成连接意外中断（未收到完成信号），请重试'),
         );
@@ -76,6 +80,9 @@ export const subscribeNodeSummaryStream = (
   }
 
   client.subscribe(JSON.stringify(body), event => {
+    if (state?.abortedByClient) {
+      return;
+    }
     if (state) {
       if (event.type === 'done') {
         state.receivedDone = true;

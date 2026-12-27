@@ -37,14 +37,22 @@ const Summary = ({ open, onClose, updateDetail }: SummaryProps) => {
 
   const createSummary = () => {
     if (!nodeDetail) return;
+    const previousSummary = summary;
+    const previousEdit = edit;
+    // 先清理旧订阅再开启新请求状态，避免旧请求回调误清 loading（F24）。
+    sseClientRef.current?.unsubscribe();
     setGenerating(true);
     setSummary('');
-    setEdit(true);
-    sseClientRef.current?.unsubscribe();
+    setEdit(false);
     sseClientRef.current = createNodeSummaryStream({
-      onComplete: () => setGenerating(false),
+      onComplete: () => {
+        setGenerating(false);
+        setEdit(true);
+      },
       onError: error => {
         setGenerating(false);
+        setSummary(previousSummary);
+        setEdit(previousEdit);
         message.error(error.message || '生成摘要失败');
       },
     });
@@ -56,8 +64,15 @@ const Summary = ({ open, onClose, updateDetail }: SummaryProps) => {
           setSummary(prev => prev + (event.content || ''));
           return;
         }
+        if (event.type === 'done') {
+          setGenerating(false);
+          setEdit(true);
+          return;
+        }
         if (event.type === 'error') {
           setGenerating(false);
+          setSummary(previousSummary);
+          setEdit(previousEdit);
           message.error(event.content || event.error || '生成摘要失败');
           sseClientRef.current?.unsubscribe();
         }

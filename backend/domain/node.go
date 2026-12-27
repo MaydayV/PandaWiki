@@ -287,17 +287,18 @@ type NodeActionReq struct {
 }
 
 type UpdateNodeReq struct {
-	ID          string          `json:"id" validate:"required"`
-	KBID        string          `json:"kb_id" validate:"required"`
-	Name        *string         `json:"name"`
-	Content     *string         `json:"content"`
-	Emoji       *string         `json:"emoji"`
-	Summary     *string         `json:"summary"`
-	Position    *float64        `json:"position"`
-	ContentType *string         `json:"content_type"`
-	NavId       *string         `json:"nav_id"`
-	ParentID    *string         `json:"parent_id,omitempty"`
-	GitHubSync  *NodeGitHubSync `json:"-"`
+	ID                string          `json:"id" validate:"required"`
+	KBID              string          `json:"kb_id" validate:"required"`
+	Name              *string         `json:"name"`
+	Content           *string         `json:"content"`
+	Emoji             *string         `json:"emoji"`
+	Summary           *string         `json:"summary"`
+	Position          *float64        `json:"position"`
+	ContentType       *string         `json:"content_type"`
+	NavId             *string         `json:"nav_id"`
+	ParentID          *string         `json:"parent_id,omitempty"`
+	GitHubSync        *NodeGitHubSync `json:"-"`
+	ClearTranslations bool            `json:"-"`
 }
 
 type ShareNodeListItemResp struct {

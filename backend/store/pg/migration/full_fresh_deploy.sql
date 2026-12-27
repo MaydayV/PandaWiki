@@ -841,7 +841,15 @@ CREATE INDEX IF NOT EXISTS node_release_backup_deleted_at_idx ON node_release_ba
 
 -- >>> BEGIN pgvector_rag (stack-slim)
 CREATE EXTENSION IF NOT EXISTS vector;
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+-- pg_trgm 为混合检索可选增强扩展：缺扩展文件或无建扩展权限时不阻断必选表初始化，运行时自动降级 ILIKE。
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_trgm;
+EXCEPTION
+    WHEN insufficient_privilege OR undefined_file OR feature_not_supported OR undefined_object THEN
+        RAISE NOTICE 'skip optional pg_trgm extension: %', SQLERRM;
+END $$;
 
 CREATE TABLE IF NOT EXISTS rag_chunks (
     id          TEXT PRIMARY KEY,
@@ -860,8 +868,17 @@ CREATE INDEX IF NOT EXISTS idx_rag_chunks_dataset_id ON rag_chunks (dataset_id);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc_id ON rag_chunks (dataset_id, doc_id);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_dataset_lang ON rag_chunks (dataset_id, lang);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_group_ids ON rag_chunks USING gin (group_ids);
-CREATE INDEX IF NOT EXISTS idx_rag_chunks_content_trgm ON rag_chunks USING gin (content gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_embedding ON rag_chunks USING hnsw (embedding vector_cosine_ops);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm') THEN
+        CREATE INDEX IF NOT EXISTS idx_rag_chunks_content_trgm ON rag_chunks USING gin (content gin_trgm_ops);
+    END IF;
+EXCEPTION
+    WHEN insufficient_privilege OR undefined_object OR feature_not_supported THEN
+        RAISE NOTICE 'skip optional idx_rag_chunks_content_trgm: %', SQLERRM;
+END $$;
 -- <<< END pgvector_rag
 
 -- >>> BEGIN rag_jobs (stack-slim)

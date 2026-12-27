@@ -261,7 +261,7 @@ func TestUpdateEmbeddingRejectsDimensionMismatchWithoutDeletingDatasets(t *testi
 	ragStore := &fakeRAGStore{
 		validateErr: errors.New("embedding dimension mismatch: got 1536 want 1024"),
 	}
-	u, settingRepo, pub, _ := newTestModelUsecase(storedModelSetting{
+	u, settingRepo, pub, modelRepo := newTestModelUsecase(storedModelSetting{
 		ModelModeSetting: domain.ModelModeSetting{Mode: consts.ModelSettingModeManual},
 		ActiveEmbedding: &embeddingIdentity{
 			Model:    "bge-m3",
@@ -283,6 +283,8 @@ func TestUpdateEmbeddingRejectsDimensionMismatchWithoutDeletingDatasets(t *testi
 	assert.Contains(t, err.Error(), "1536")
 	assert.Empty(t, ragStore.deletedDatasets)
 	assert.Empty(t, pub.published)
+	// F8: modelRepo must NOT be mutated when dimension validation fails.
+	assert.Equal(t, "bge-m3", modelRepo.byID["m-emb"].Model)
 
 	var persisted storedModelSetting
 	require.NoError(t, json.Unmarshal(settingRepo.raw, &persisted))
@@ -300,7 +302,7 @@ func TestEmbeddingRebuildPersistsAndResumesWithSameRequestID(t *testing.T) {
 		},
 	}, ragStore)
 
-	// Simulate crash/failure during publish after datasets were already replaced.
+	// Simulate crash/failure during publish after staging datasets were created.
 	pub.failNext = true
 	err := u.Update(context.Background(), &domain.UpdateModelReq{
 		ID: "m-emb",
@@ -313,6 +315,8 @@ func TestEmbeddingRebuildPersistsAndResumesWithSameRequestID(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Equal(t, 1, ragStore.createdDatasets)
+	// F6: old dataset must NOT be deleted before rebuild finishes.
+	assert.Empty(t, ragStore.deletedDatasets)
 
 	var mid storedModelSetting
 	require.NoError(t, json.Unmarshal(settingRepo.raw, &mid))
@@ -321,18 +325,67 @@ func TestEmbeddingRebuildPersistsAndResumesWithSameRequestID(t *testing.T) {
 	firstRequestID := mid.Rebuild.RequestID
 	require.NotEmpty(t, firstRequestID)
 
-	// Retry saving mode/model: must resume without recreating datasets and reuse the exact RequestID.
+	// Retry saving mode/model: must resume without recreating staging datasets and reuse the exact RequestID.
 	err = u.SwitchMode(context.Background(), &domain.SwitchModeReq{
 		Mode: string(consts.ModelSettingModeManual),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 1, ragStore.createdDatasets)
-	require.Len(t, pub.published, 1)
+	require.Len(t, pub.published, 2)
+	assert.Equal(t, "upsert", pub.published[0].Action)
+	assert.Equal(t, "ds-new", pub.published[0].DatasetID)
 	assert.Equal(t, firstRequestID, pub.published[0].RequestID)
+	assert.Equal(t, "switch_dataset", pub.published[1].Action)
+	assert.Equal(t, "ds-old", pub.published[1].OldDatasetID)
+	assert.Equal(t, firstRequestID, pub.published[1].RequestID)
 
 	var after storedModelSetting
 	require.NoError(t, json.Unmarshal(settingRepo.raw, &after))
 	assert.Nil(t, after.Rebuild)
 	require.NotNil(t, after.ActiveEmbedding)
 	assert.Equal(t, "bge-large-zh-v1.5", after.ActiveEmbedding.Model)
+}
+
+func TestEmbeddingRebuildSwitchBackToOldModelIssuesFreshRequestID(t *testing.T) {
+	ragStore := &fakeRAGStore{}
+	u, settingRepo, pub, _ := newTestModelUsecase(storedModelSetting{
+		ModelModeSetting: domain.ModelModeSetting{Mode: consts.ModelSettingModeManual},
+		ActiveEmbedding: &embeddingIdentity{
+			Model:    "bge-m3",
+			Provider: "openai",
+			BaseURL:  "https://api.example.com",
+		},
+	}, ragStore)
+
+	// Start A -> B, fail during publish after staging B's dataset.
+	pub.failNext = true
+	err := u.Update(context.Background(), &domain.UpdateModelReq{
+		ID: "m-emb",
+		BaseModelInfo: domain.BaseModelInfo{
+			Provider: "openai",
+			Model:    "bge-large-zh-v1.5",
+			BaseURL:  "https://api.example.com",
+			Type:     domain.ModelTypeEmbedding,
+		},
+	})
+	require.Error(t, err)
+
+	var mid storedModelSetting
+	require.NoError(t, json.Unmarshal(settingRepo.raw, &mid))
+	require.NotNil(t, mid.Rebuild)
+	requestIDForB := mid.Rebuild.RequestID
+
+	// Now switch back to A (bge-m3): MUST NOT reuse B's RequestID (F9).
+	err = u.Update(context.Background(), &domain.UpdateModelReq{
+		ID: "m-emb",
+		BaseModelInfo: domain.BaseModelInfo{
+			Provider: "openai",
+			Model:    "bge-m3",
+			BaseURL:  "https://api.example.com",
+			Type:     domain.ModelTypeEmbedding,
+		},
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, pub.published)
+	assert.NotEqual(t, requestIDForB, pub.published[0].RequestID)
 }

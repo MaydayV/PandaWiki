@@ -63,4 +63,24 @@ func TestShouldSkipSyncedFileChecksImageSHAAndPublishStatus(t *testing.T) {
 		assert.False(t, skip)
 		assert.False(t, needsPublish)
 	})
+
+	t.Run("unchanged md but missing newly configured translation language -> enqueue translate (F10)", func(t *testing.T) {
+		node := pgrepo.GitHubSyncedNode{
+			ID:               "n1",
+			SHA:              "md-sha-1",
+			Status:           int(domain.NodeStatusPublished),
+			ImagesJSON:       []byte(`{"docs/stable.png:img-sha-1":"/static-file/k1"}`),
+			TranslationsJSON: []byte(`{"zh-CN":{"name":"指南","content":"正文"}}`),
+		}
+		d := evaluateSyncedFileSkip(node, "md-sha-1", tree, true, []string{"zh-CN", "en-US"})
+		assert.True(t, d.skipFetch)
+		assert.False(t, d.needsPublish)
+		assert.True(t, d.needsTranslate)
+
+		// When all configured target languages are present, no translate needed.
+		node.TranslationsJSON = []byte(`{"zh-CN":{"name":"指南","content":"正文"},"en-US":{"name":"Guide","content":"Body"}}`)
+		d2 := evaluateSyncedFileSkip(node, "md-sha-1", tree, true, []string{"zh-CN", "en-US"})
+		assert.True(t, d2.skipFetch)
+		assert.False(t, d2.needsTranslate)
+	})
 }

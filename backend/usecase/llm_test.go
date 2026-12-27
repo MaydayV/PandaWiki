@@ -3,7 +3,9 @@ package usecase
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -66,4 +68,32 @@ func TestStreamAggregatedSummaryDoesNotAppendFallbackAfterPartialOutput(t *testi
 	})
 	require.Error(t, err)
 	assert.Equal(t, []string{"partial-summary"}, chunks)
+}
+
+func TestChatWithAgentHandlesNilResponseMeta(t *testing.T) {
+	reader, writer := schema.Pipe[*schema.Message](2)
+	// ResponseMeta is nil on intermediate chunks for many providers (F23).
+	writer.Send(&schema.Message{Content: "hello ", ResponseMeta: nil}, nil)
+	writer.Send(&schema.Message{Content: "world", ResponseMeta: nil}, nil)
+	writer.Close()
+
+	fakeModel := &fakeStreamChatModel{writer: writer, reader: reader}
+	u := &LLMUsecase{}
+	usage := schema.TokenUsage{}
+
+	var sb strings.Builder
+	err := u.ChatWithAgent(context.Background(), fakeModel, []*schema.Message{schema.UserMessage("hi")}, &usage, func(_ context.Context, _, chunk string) error {
+		sb.WriteString(chunk)
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "hello world", sb.String())
+}
+
+func TestTruncateRunesPreservesUTF8(t *testing.T) {
+	src := strings.Repeat("中文摘要🚀", 150)
+	got := truncateRunes(src, 500)
+	assert.True(t, utf8.ValidString(got))
+	assert.True(t, strings.HasSuffix(got, "..."))
+	assert.Equal(t, 503, len([]rune(got)))
 }

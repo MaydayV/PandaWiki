@@ -39,9 +39,11 @@ type embeddingIdentity struct {
 }
 
 type embeddingRebuild struct {
-	RequestID     string             `json:"request_id"`
-	DatasetsReady bool               `json:"datasets_ready"`
-	Target        *embeddingIdentity `json:"target,omitempty"`
+	RequestID      string             `json:"request_id"`
+	DatasetsReady  bool               `json:"datasets_ready"`
+	Target         *embeddingIdentity `json:"target,omitempty"`
+	TargetDatasets map[string]string  `json:"target_datasets,omitempty"` // kbID -> staging newDatasetID (F6)
+	OldDatasets    map[string]string  `json:"old_datasets,omitempty"`    // kbID -> previous activeDatasetID (F6)
 }
 
 type modelRepoStore interface {
@@ -127,6 +129,11 @@ func (u *ModelUsecase) Create(ctx context.Context, model *domain.Model) error {
 	u.configMu.Lock()
 	defer u.configMu.Unlock()
 
+	if model.Type == domain.ModelTypeEmbedding {
+		if err := u.preValidateManualEmbedding(ctx, model); err != nil {
+			return err
+		}
+	}
 	if err := u.modelRepo.Create(ctx, model); err != nil {
 		return err
 	}
@@ -140,40 +147,93 @@ func (u *ModelUsecase) GetList(ctx context.Context) ([]*domain.ModelListItem, er
 	return u.modelRepo.GetList(ctx)
 }
 
-func (u *ModelUsecase) replaceEmbeddingDatasets(ctx context.Context) error {
+// stageEmbeddingDatasets 为每个 KB 分配独立的 staging dataset，但不提前切换 kb.DatasetID 或删旧库，
+// 由每个 KB 的 switch_dataset 任务在全部文档构建完成后原子切换，消除重建期搜索真空（F6）。
+func (u *ModelUsecase) stageEmbeddingDatasets(ctx context.Context, job *embeddingRebuild) error {
 	kbList, err := u.kbRepo.GetKnowledgeBaseList(ctx)
 	if err != nil {
 		return fmt.Errorf("get knowledge base list failed: %w", err)
 	}
+	if job.TargetDatasets == nil {
+		job.TargetDatasets = make(map[string]string, len(kbList))
+	}
+	if job.OldDatasets == nil {
+		job.OldDatasets = make(map[string]string, len(kbList))
+	}
 	for _, kb := range kbList {
+		if job.TargetDatasets[kb.ID] != "" {
+			continue
+		}
 		newDatasetID, err := u.ragStore.CreateKnowledgeBase(ctx)
 		if err != nil {
 			return fmt.Errorf("create new dataset failed: %w", err)
 		}
-		if err := u.kbRepo.UpdateDatasetID(ctx, kb.ID, newDatasetID); err != nil {
-			return fmt.Errorf("update knowledge base dataset id failed: %w", err)
+		job.TargetDatasets[kb.ID] = newDatasetID
+		job.OldDatasets[kb.ID] = kb.DatasetID
+	}
+	return nil
+}
+
+func (u *ModelUsecase) publishEmbeddingRebuild(ctx context.Context, job *embeddingRebuild) error {
+	if err := u.nodeRepo.TraverseNodesByCursor(ctx, func(nodeRelease *domain.NodeRelease) error {
+		nodeContentVectorRequests := []*domain.NodeReleaseVectorRequest{
+			{
+				KBID:          nodeRelease.KBID,
+				NodeReleaseID: nodeRelease.ID,
+				DatasetID:     job.TargetDatasets[nodeRelease.KBID],
+				Action:        "upsert",
+				// 切换 embedding 模型后全量重建，必须绕过内容级幂等检查。
+				Force:     true,
+				RequestID: job.RequestID,
+			},
 		}
-		if err := u.ragStore.DeleteKnowledgeBase(ctx, kb.DatasetID); err != nil {
-			return fmt.Errorf("delete old dataset failed: %w", err)
+		return u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, nodeContentVectorRequests)
+	}); err != nil {
+		return err
+	}
+
+	// 为每个 KB 入队收尾切换任务：待同 RequestID 的 upsert 全部完成后原子切换 dataset_id 并清理旧库。
+	for kbID, newDatasetID := range job.TargetDatasets {
+		if newDatasetID == "" {
+			continue
+		}
+		if err := u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, []*domain.NodeReleaseVectorRequest{
+			{
+				KBID:         kbID,
+				DatasetID:    newDatasetID,
+				OldDatasetID: job.OldDatasets[kbID],
+				Action:       "switch_dataset",
+				RequestID:    job.RequestID,
+			},
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (u *ModelUsecase) publishEmbeddingRebuild(ctx context.Context, requestID string) error {
-	return u.nodeRepo.TraverseNodesByCursor(ctx, func(nodeRelease *domain.NodeRelease) error {
-		nodeContentVectorRequests := []*domain.NodeReleaseVectorRequest{
-			{
-				KBID:          nodeRelease.KBID,
-				NodeReleaseID: nodeRelease.ID,
-				Action:        "upsert",
-				// 切换 embedding 模型后全量重建，必须绕过内容级幂等检查。
-				Force:     true,
-				RequestID: requestID,
-			},
+func (u *ModelUsecase) preValidateManualEmbedding(ctx context.Context, candidate *domain.Model) error {
+	setting, err := u.loadModelSetting(ctx)
+	if err != nil {
+		// 系统尚未初始化 model_mode 时不阻塞建表；其余读取错误 fail-closed。
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
 		}
-		return u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, nodeContentVectorRequests)
-	})
+		return err
+	}
+	if setting.Mode != consts.ModelSettingModeManual {
+		return nil
+	}
+	return u.validateEmbeddingDimension(ctx, candidate)
+}
+
+func (u *ModelUsecase) validateEmbeddingDimension(ctx context.Context, model *domain.Model) error {
+	if validator, ok := u.ragStore.(rag.EmbeddingDimensionValidator); ok {
+		if err := validator.ValidateEmbeddingDimension(ctx, model); err != nil {
+			return fmt.Errorf("validate embedding model dimension: %w", err)
+		}
+	}
+	return nil
 }
 
 func (u *ModelUsecase) Update(ctx context.Context, req *domain.UpdateModelReq) error {
@@ -182,8 +242,25 @@ func (u *ModelUsecase) Update(ctx context.Context, req *domain.UpdateModelReq) e
 
 	var prevModel *domain.Model
 	if req.Type == domain.ModelTypeEmbedding {
-		if existing, err := u.modelRepo.GetModelByID(ctx, req.ID); err == nil {
-			prevModel = existing
+		// F8：必须先读旧配置（失败 fail-closed），并在落库前校验新模型维度，防止脏配置持久化。
+		existing, err := u.modelRepo.GetModelByID(ctx, req.ID)
+		if err != nil {
+			return fmt.Errorf("load existing embedding model failed: %w", err)
+		}
+		prevModel = existing
+
+		candidate := &domain.Model{
+			ID:         req.ID,
+			Provider:   req.Provider,
+			Model:      req.Model,
+			BaseURL:    req.BaseURL,
+			APIKey:     req.APIKey,
+			APIHeader:  req.APIHeader,
+			APIVersion: req.APIVersion,
+			Type:       req.Type,
+		}
+		if err := u.preValidateManualEmbedding(ctx, candidate); err != nil {
+			return err
 		}
 	}
 
@@ -198,6 +275,27 @@ func (u *ModelUsecase) Update(ctx context.Context, req *domain.UpdateModelReq) e
 		return u.syncManualEmbeddingModel(ctx, model, prevModel)
 	}
 	return u.ragStore.UpsertModel(ctx, model)
+}
+
+// RecoverPendingRebuild 在进程冷启动时恢复持久化模型配置并续跑未完成的 embedding 重建（F7）。
+func (u *ModelUsecase) RecoverPendingRebuild(ctx context.Context) error {
+	u.configMu.Lock()
+	defer u.configMu.Unlock()
+
+	setting, err := u.loadModelSetting(ctx)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if setting.Mode == "" {
+		return nil
+	}
+	if err := u.updateRAGModelsByMode(ctx, string(setting.Mode), setting.AutoModeAPIKey, setting.AutoModeProvider, setting.AutoModeAPIBaseURL); err != nil {
+		return err
+	}
+	return nil
 }
 
 // 自动模式下编辑手动 embedding 仅保存配置，应用手动模式时再同步。
@@ -267,22 +365,44 @@ func (u *ModelUsecase) syncEmbeddingModel(ctx context.Context, model *domain.Mod
 	}
 
 	changed := embeddingModelChanged(old, model)
-	resumingSameTarget := setting.Rebuild != nil && setting.Rebuild.Target != nil &&
+	hasPendingRebuild := setting.Rebuild != nil
+	resumingSameTarget := hasPendingRebuild && setting.Rebuild.Target != nil &&
 		!embeddingModelChanged(setting.Rebuild.Target.toModel(), model)
 
-	if changed && !resumingSameTarget {
-		// 本地 PGRAG 固定 vector 列维度：先校验新模型真实输出维度，不匹配严禁写入 rebuild 或删旧索引。
-		if validator, ok := u.ragStore.(rag.EmbeddingDimensionValidator); ok {
-			if err := validator.ValidateEmbeddingDimension(ctx, model); err != nil {
-				return fmt.Errorf("validate embedding model dimension: %w", err)
+	switch {
+	case hasPendingRebuild && !resumingSameTarget:
+		// F9：A→B 中途失败后切回 A 或切往 C 时，绝不能沿用 B 的 RequestID 混用向量空间。
+		if !changed && !setting.Rebuild.DatasetsReady {
+			setting.Rebuild = nil
+			if err := u.saveModelSetting(ctx, setting); err != nil {
+				return err
+			}
+		} else {
+			if err := u.validateEmbeddingDimension(ctx, model); err != nil {
+				return err
+			}
+			setting.Rebuild = &embeddingRebuild{
+				RequestID: uuid.NewString(),
+				Target:    embeddingIdentityFromModel(model),
+			}
+			if err := u.saveModelSetting(ctx, setting); err != nil {
+				return err
 			}
 		}
-		// 先持久化 rebuild 状态，再修改生效模型与重建 dataset。即使中途中断，下次保存可继续恢复。
+	case changed && !resumingSameTarget:
+		if err := u.validateEmbeddingDimension(ctx, model); err != nil {
+			return err
+		}
 		setting.Rebuild = &embeddingRebuild{
 			RequestID: uuid.NewString(),
 			Target:    embeddingIdentityFromModel(model),
 		}
 		if err := u.saveModelSetting(ctx, setting); err != nil {
+			return err
+		}
+	case old == nil && setting.ActiveEmbedding == nil:
+		// F8：首次初始化无 ActiveEmbedding 时同样校验维度，避免首次配错维度被静默记住。
+		if err := u.validateEmbeddingDimension(ctx, model); err != nil {
 			return err
 		}
 	}
@@ -304,7 +424,7 @@ func (u *ModelUsecase) syncEmbeddingModel(ctx context.Context, model *domain.Mod
 
 	u.logger.Info("rebuilding embedding records", log.String("request_id", job.RequestID))
 	if !job.DatasetsReady {
-		if err := u.replaceEmbeddingDatasets(ctx); err != nil {
+		if err := u.stageEmbeddingDatasets(ctx, job); err != nil {
 			return err
 		}
 		job.DatasetsReady = true
@@ -312,8 +432,8 @@ func (u *ModelUsecase) syncEmbeddingModel(ctx context.Context, model *domain.Mod
 			return err
 		}
 	}
-	// 重试复用同一请求 ID，已完成的文档由消费者按请求去重。
-	if err := u.publishEmbeddingRebuild(ctx, job.RequestID); err != nil {
+	// 重试复用同一请求 ID，已完成的文档由消费者按请求去重；全部完成后由 switch_dataset 原子切换。
+	if err := u.publishEmbeddingRebuild(ctx, job); err != nil {
 		return fmt.Errorf("publish embedding rebuild: %w", err)
 	}
 	setting.Rebuild = nil

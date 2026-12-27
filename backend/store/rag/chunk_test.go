@@ -3,6 +3,7 @@ package rag
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/chaitin/panda-wiki/utils"
 	"github.com/pkoukk/tiktoken-go"
@@ -85,6 +86,29 @@ func TestSplitMarkdownChunksTokenOverlap(t *testing.T) {
 	lastOfFirst := firstWords[len(firstWords)-1]
 	if !strings.Contains(chunks[1], lastOfFirst) && secondWords[0] != lastOfFirst {
 		t.Fatalf("expected ~10%% overlap between chunk 0 (%q) and chunk 1 (%q)", chunks[0], chunks[1])
+	}
+}
+
+func TestSplitMarkdownChunksPreservesValidUTF8ForChineseAndEmoji(t *testing.T) {
+	tiktoken.SetBpeLoader(&utils.Localloader{})
+
+	text := strings.Repeat("端侧向量检索与多语言部署指南🚀🎉🔥测试片段，", 20)
+	for _, limit := range []int{5, 7, 11} {
+		chunks, err := SplitMarkdownChunks(text, limit)
+		if err != nil {
+			t.Fatalf("SplitMarkdownChunks(limit=%d) failed: %v", limit, err)
+		}
+		if len(chunks) < 2 {
+			t.Fatalf("expected multiple chunks for limit=%d, got %d", limit, len(chunks))
+		}
+		for idx, ch := range chunks {
+			if !utf8.ValidString(ch) {
+				t.Fatalf("chunk %d (limit=%d) is invalid UTF-8: %q", idx, limit, ch)
+			}
+			if strings.ContainsRune(ch, utf8.RuneError) {
+				t.Fatalf("chunk %d (limit=%d) contains U+FFFD replacement rune: %q", idx, limit, ch)
+			}
+		}
 	}
 }
 

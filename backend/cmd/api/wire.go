@@ -40,6 +40,7 @@ type App struct {
 	Handlers          *v1.APIHandlers
 	ShareHandlers     *share.ShareHandler
 	GitHubSyncUsecase *usecase.GitHubSyncUsecase
+	ModelUsecase      *usecase.ModelUsecase
 	Config            *config.Config
 	Logger            *log.Logger
 	Telemetry         *telemetry.Client

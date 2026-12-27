@@ -41,6 +41,14 @@ func main() {
 
 	if app.Config.RunWorker {
 		app.Logger.Info("embedded worker enabled (RUN_WORKER=1)")
+		// 冷启动恢复持久化模型配置及未完成的 embedding 重建（F7）
+		go func() {
+			recoverCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if err := app.ModelUsecase.RecoverPendingRebuild(recoverCtx); err != nil {
+				app.Logger.Warn("recover model mode/rebuild on startup failed", log.Error(err))
+			}
+		}()
 		app.StatCronHandler.Start()
 		// GitHub MD 同步定时循环（每分钟检查到期配置；interval=0 时仅手动触发）
 		app.GitHubSyncUsecase.StartSyncLoop(ctx)

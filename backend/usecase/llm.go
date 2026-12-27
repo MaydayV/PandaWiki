@@ -205,8 +205,8 @@ func (u *LLMUsecase) ChatWithAgent(
 			return fmt.Errorf("on chunk data: %w", err)
 		}
 
-		// set to usage
-		if msg.ResponseMeta.Usage != nil {
+		// set to usage (guard nil ResponseMeta to prevent panic, F23)
+		if usage != nil && msg != nil && msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
 			*usage = *msg.ResponseMeta.Usage
 		}
 	}
@@ -250,17 +250,17 @@ func (u *LLMUsecase) SummaryNode(ctx context.Context, kbID string, model *domain
 		summary, err := u.requestSummary(ctx, kbID, chatModel, name, chunk)
 		if err != nil {
 			u.logger.Error("Failed to generate summary for chunk", log.Int("chunk_index", idx), log.Error(err))
-			continue
+			return "", fmt.Errorf("generate summary for chunk %d failed: %w", idx, err)
 		}
 		if summary == "" {
 			u.logger.Warn("Empty summary returned for chunk", log.Int("chunk_index", idx))
-			continue
+			return "", fmt.Errorf("empty summary returned for chunk %d", idx)
 		}
 		summaries = append(summaries, summary)
 	}
 
-	if len(summaries) == 0 {
-		return "", fmt.Errorf("failed to generate summary for document %s", name)
+	if len(summaries) == 1 {
+		return summaries[0], nil
 	}
 
 	// Join all summaries and generate final summary
@@ -268,13 +268,18 @@ func (u *LLMUsecase) SummaryNode(ctx context.Context, kbID string, model *domain
 	finalSummary, err := u.requestSummary(ctx, kbID, chatModel, name, joined)
 	if err != nil {
 		u.logger.Error("Failed to generate final summary, using aggregated summaries", log.Error(err))
-		// Fallback: return the joined summaries directly
-		if len(joined) > 500 {
-			return joined[:500] + "...", nil
-		}
-		return joined, nil
+		// Fallback: return rune-safe truncated aggregated summaries (F22)
+		return truncateRunes(joined, 500), nil
 	}
 	return finalSummary, nil
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
 }
 
 func (u *LLMUsecase) TranslateNode(ctx context.Context, model *domain.Model, sourceLanguage, targetLanguage, name, content, summary string) (*domain.NodeTranslationContent, error) {
@@ -703,18 +708,15 @@ func (u *LLMUsecase) StreamSummaryNode(
 		summary, summaryErr := u.requestSummary(ctx, kbID, chatModel, name, chunk)
 		if summaryErr != nil {
 			u.logger.Error("Failed to generate summary for chunk", log.Int("chunk_index", idx), log.Error(summaryErr))
-			continue
+			return fmt.Errorf("generate summary for chunk %d failed: %w", idx, summaryErr)
 		}
 		if summary == "" {
 			u.logger.Warn("Empty summary returned for chunk", log.Int("chunk_index", idx))
-			continue
+			return fmt.Errorf("empty summary returned for chunk %d", idx)
 		}
 		summaries = append(summaries, summary)
 	}
 
-	if len(summaries) == 0 {
-		return fmt.Errorf("failed to generate summary for document %s", name)
-	}
 	if len(summaries) == 1 {
 		if err := onChunk(ctx, "data", summaries[0]); err != nil {
 			return fmt.Errorf("on chunk data: %w", err)
@@ -748,11 +750,7 @@ func (u *LLMUsecase) streamAggregatedSummary(
 		if u.logger != nil {
 			u.logger.Error("Failed to generate final summary, using aggregated summaries", log.Error(err))
 		}
-		fallback := joined
-		runes := []rune(fallback)
-		if len(runes) > 500 {
-			fallback = string(runes[:500]) + "..."
-		}
+		fallback := truncateRunes(joined, 500)
 		if chunkErr := onChunk(ctx, "data", fallback); chunkErr != nil {
 			return fmt.Errorf("on chunk data: %w", chunkErr)
 		}

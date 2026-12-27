@@ -130,11 +130,18 @@ const CardGitHubSync = () => {
         skipped?: number;
         deleted?: number;
         failed?: number;
+        errors?: string[];
         duration?: string;
       };
-      message.success(
-        `同步完成：新建 ${r.created ?? 0}，更新 ${r.updated ?? 0}，跳过 ${r.skipped ?? 0}，删除 ${r.deleted ?? 0}，失败 ${r.failed ?? 0}（${r.duration ?? ''}）`,
-      );
+      const summaryText = `同步完成：新建 ${r.created ?? 0}，更新 ${r.updated ?? 0}，跳过 ${r.skipped ?? 0}，删除 ${r.deleted ?? 0}，失败 ${r.failed ?? 0}（${r.duration ?? ''}）`;
+      if ((r.failed ?? 0) > 0 || (r.errors && r.errors.length > 0)) {
+        const extra = r.errors?.length
+          ? `：${r.errors.slice(0, 2).join('；')}`
+          : '';
+        message.warning(`${summaryText}${extra}`);
+      } else {
+        message.success(summaryText);
+      }
       loadConfig();
     } catch {
       // 全局拦截器已提示

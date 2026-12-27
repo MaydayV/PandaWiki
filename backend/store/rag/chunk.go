@@ -2,6 +2,7 @@ package rag
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pkoukk/tiktoken-go"
 )
@@ -196,23 +197,53 @@ func splitByTokenLimit(text string, maxTokens int) ([]string, error) {
 		return []string{text}, nil
 	}
 
-	// ~10% sliding overlap keeps boundary context intact while ensuring strict forward progress.
+	// ~10% sliding overlap keeps boundary context intact while ensuring strict forward progress
+	// and aligning slice boundaries to valid multi-byte UTF-8 rune boundaries (F19).
 	overlap := maxTokens / 10
 	step := maxTokens - overlap
 	if step < 1 {
 		step = 1
 	}
 
+	sourceHasReplacement := strings.ContainsRune(text, utf8.RuneError)
 	result := make([]string, 0, (len(tokens)+step-1)/step)
-	for i := 0; i < len(tokens); i += step {
-		end := i + maxTokens
+
+	for i := 0; i < len(tokens); {
+		// Align start forward past any partial leading UTF-8 bytes if needed.
+		start := i
+		end := start + maxTokens
 		if end > len(tokens) {
 			end = len(tokens)
 		}
-		result = append(result, encoding.Decode(tokens[i:end]))
-		if end == len(tokens) {
+
+		// Extend end by up to 3 BPE tokens to complete any split multi-byte UTF-8 sequence.
+		decoded := encoding.Decode(tokens[start:end])
+		for !sourceHasReplacement && end < len(tokens) && end < start+maxTokens+3 && strings.HasSuffix(decoded, string(utf8.RuneError)) {
+			end++
+			decoded = encoding.Decode(tokens[start:end])
+		}
+		if !sourceHasReplacement {
+			decoded = strings.TrimLeft(decoded, string(utf8.RuneError))
+			decoded = strings.TrimRight(decoded, string(utf8.RuneError))
+		}
+		if decoded != "" && utf8.ValidString(decoded) {
+			result = append(result, decoded)
+		}
+		if end >= len(tokens) {
 			break
 		}
+
+		next := i + step
+		// Advance next past a split multi-byte UTF-8 prefix while preserving strict monotonic progress.
+		if !sourceHasReplacement {
+			for next < end && next < len(tokens) && strings.HasPrefix(encoding.Decode(tokens[next:end]), string(utf8.RuneError)) {
+				next++
+			}
+		}
+		if next <= i {
+			next = i + 1
+		}
+		i = next
 	}
 	return result, nil
 }

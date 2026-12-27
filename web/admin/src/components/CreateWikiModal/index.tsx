@@ -90,8 +90,21 @@ const CreateWikiModal = () => {
       step3ImportRef.current
         ?.onSubmit?.()
         .then(res => {
-          setNodeIds(res.map(item => item.id));
+          const ids = (res || [])
+            .map(item => item?.id?.trim())
+            .filter((id): id is string => Boolean(id));
+          if (!res || ids.length !== res.length || ids.length === 0) {
+            message.error('导入样例文档未返回完整节点 ID，请重试');
+            return;
+          }
+          setNodeIds(ids);
           setActiveStep(prev => prev + 1);
+        })
+        .catch((err: unknown) => {
+          const errMsg = err instanceof Error ? err.message : '';
+          if (errMsg) {
+            message.error(errMsg);
+          }
         })
         .finally(() => {
           setLoading(false);

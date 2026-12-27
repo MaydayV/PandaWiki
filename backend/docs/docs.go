@@ -7789,6 +7789,10 @@ const docTemplate = `{
                     "description": "默认 main",
                     "type": "string"
                 },
+                "config_version": {
+                    "description": "每次 SaveConfig 递增，防旧同步覆盖新配置状态（F12）",
+                    "type": "integer"
+                },
                 "delete_orphans": {
                     "description": "仓库删除的文件是否同步删除节点（默认 false）",
                     "type": "boolean"
@@ -7812,6 +7816,9 @@ const docTemplate = `{
                 },
                 "last_sync_at": {
                     "type": "string"
+                },
+                "last_sync_has_pending_publish": {
+                    "type": "boolean"
                 },
                 "last_sync_has_pending_work": {
                     "type": "boolean"

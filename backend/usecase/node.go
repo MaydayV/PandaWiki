@@ -462,7 +462,8 @@ func (u *NodeUsecase) SummaryNode(ctx context.Context, req *domain.NodeSummaryRe
 		}
 		sum := sha256.Sum256([]byte(node.ID + ":" + node.Content))
 		dedupeKey := fmt.Sprintf("summary:%x", sum)
-		if err := u.nodeRepo.UpdateNodeSummary(ctx, req.KBID, node.ID, summary, dedupeKey, ""); err != nil {
+		// 校验源正文与原摘要未被并发修改且检查受影响行数，避免慢请求覆写新摘要或误打回草稿（F21）。
+		if err := u.nodeRepo.UpdateNodeSummaryIfMatch(ctx, req.KBID, node.ID, node.Content, node.Meta.Summary, summary, dedupeKey, ""); err != nil {
 			return fmt.Errorf("save node summary failed: %w", err)
 		}
 		return nil
@@ -1263,14 +1264,9 @@ func (u *NodeUsecase) AutoTranslateNode(ctx context.Context, req *v1.NodeAutoTra
 	}
 
 	// 若译文此前已落库但上次发布失败（节点处于 Draft/Unreleased），重试时即使
-	// len(translatedLanguages)==0 也继续执行发布，避免永久卡在未发布态。
+	// len(translatedLanguages)==0 也继续执行单事务原子发布（F4 + F8）。
 	published := false
 	if req.PublishToLatestRelease && (len(translatedLanguages) > 0 || latestStatus != domain.NodeStatusPublished) {
-		releaseIDs, err := u.nodeRepo.CreateNodeReleasesAndEnqueueRagJobs(ctx, req.KBID, userID, []string{req.NodeID})
-		if err != nil {
-			return nil, fmt.Errorf("create node release failed: %w", err)
-		}
-
 		release := &domain.KBRelease{
 			ID:          uuid.New().String(),
 			KBID:        req.KBID,
@@ -1279,12 +1275,7 @@ func (u *NodeUsecase) AutoTranslateNode(ctx context.Context, req *v1.NodeAutoTra
 			PublisherId: userID,
 			CreatedAt:   time.Now(),
 		}
-		if err := u.kbRepo.CreateKBRelease(ctx, release); err != nil {
-			if len(releaseIDs) > 0 {
-				if revertErr := u.nodeRepo.RevertNodeReleases(ctx, req.KBID, releaseIDs); revertErr != nil {
-					return nil, fmt.Errorf("create kb release failed: %w (compensation also failed: %w)", err, revertErr)
-				}
-			}
+		if _, err := u.kbRepo.PublishKBReleaseAtomic(ctx, release, []string{req.NodeID}); err != nil {
 			return nil, fmt.Errorf("create kb release failed: %w", err)
 		}
 		published = true

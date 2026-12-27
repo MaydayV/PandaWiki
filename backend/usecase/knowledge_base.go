@@ -169,17 +169,6 @@ func (u *KnowledgeBaseUsecase) DeleteKnowledgeBase(ctx context.Context, kbID str
 }
 
 func (u *KnowledgeBaseUsecase) CreateKBRelease(ctx context.Context, req *domain.CreateKBReleaseReq, userId string) (string, error) {
-	// releaseIDs 提升到函数作用域：KB release 创建失败时补偿回退需要它
-	var releaseIDs []string
-	if len(req.NodeIDs) > 0 {
-		// 发布快照与 PG rag_jobs 入队在同一个 DB 事务中完成，避免节点已 Published 但未入队
-		ids, err := u.nodeRepo.CreateNodeReleasesAndEnqueueRagJobs(ctx, req.KBID, userId, req.NodeIDs)
-		if err != nil {
-			return "", fmt.Errorf("failed to create published nodes: %w", err)
-		}
-		releaseIDs = ids
-	}
-
 	release := &domain.KBRelease{
 		ID:          uuid.New().String(),
 		KBID:        req.KBID,
@@ -188,13 +177,8 @@ func (u *KnowledgeBaseUsecase) CreateKBRelease(ctx context.Context, req *domain.
 		PublisherId: userId,
 		CreatedAt:   time.Now(),
 	}
-	if err := u.repo.CreateKBRelease(ctx, release); err != nil {
-		// 补偿：KB release 失败时回退本轮 node_releases 并按原发布历史恢复状态（Draft/Unreleased）
-		if len(releaseIDs) > 0 {
-			if revertErr := u.nodeRepo.RevertNodeReleases(ctx, req.KBID, releaseIDs); revertErr != nil {
-				return "", fmt.Errorf("failed to create kb release: %w (compensation also failed: %w)", err, revertErr)
-			}
-		}
+	// 单事务原子发布：按 KB 锁行串行化，将节点状态/release/audit、KB 快照与 PG rag_jobs 入队收拢至同一事务（F4）。
+	if _, err := u.repo.PublishKBReleaseAtomic(ctx, release, req.NodeIDs); err != nil {
 		return "", fmt.Errorf("failed to create kb release: %w", err)
 	}
 
@@ -744,74 +728,67 @@ func (u *KnowledgeBaseUsecase) ReindexRAG(ctx context.Context, kbID string, recr
 	}
 
 	oldDatasetID := kb.DatasetID
+	targetDatasetID := kb.DatasetID
+	rebuildRequestID := uuid.NewString()
 	if recreateDataset {
+		// 零真空重建（F6）：分配新 dataset 作为构建目标，但保留 kb.DatasetID 指向旧库继续提供检索；
+		// 待全部 upsert 任务完成后再由 switch_dataset 原子切换读指针并清理旧库。
 		newDatasetID, err := u.rag.CreateKnowledgeBase(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("create new dataset failed: %w", err)
 		}
-		if err := u.repo.UpdateDatasetID(ctx, kbID, newDatasetID); err != nil {
-			return 0, fmt.Errorf("update dataset id failed: %w", err)
-		}
-		kb.DatasetID = newDatasetID
+		targetDatasetID = newDatasetID
 	}
 
-	queued := 0
-	failed := 0
-	var firstErr error
+	upsertReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(releases))
+	docNodeIDs := make([]string, 0, len(releases))
 	for _, release := range releases {
 		if release.Type == domain.NodeTypeFolder {
 			continue
 		}
-		if err := u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, []*domain.NodeReleaseVectorRequest{
-			{
-				KBID:          kbID,
-				NodeReleaseID: release.ID,
-				Action:        "upsert",
-				Force:         true,
-			},
-		}); err != nil {
-			failed++
-			if firstErr == nil {
-				firstErr = err
-			}
-			u.logger.Error("queue rag reindex failed",
-				log.String("node_release_id", release.ID),
-				log.Error(err))
-			continue
+		upsertReqs = append(upsertReqs, &domain.NodeReleaseVectorRequest{
+			KBID:          kbID,
+			NodeReleaseID: release.ID,
+			DatasetID:     targetDatasetID,
+			Action:        "upsert",
+			Force:         true,
+			RequestID:     rebuildRequestID,
+		})
+		docNodeIDs = append(docNodeIDs, release.NodeID)
+	}
+
+	if recreateDataset && targetDatasetID != oldDatasetID {
+		upsertReqs = append(upsertReqs, &domain.NodeReleaseVectorRequest{
+			KBID:         kbID,
+			DatasetID:    targetDatasetID,
+			OldDatasetID: oldDatasetID,
+			Action:       "switch_dataset",
+			RequestID:    rebuildRequestID,
+		})
+	}
+
+	if len(upsertReqs) > 0 {
+		if err := u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, upsertReqs); err != nil {
+			return 0, fmt.Errorf("failed to queue %d document(s) for rag reindex: %w", len(docNodeIDs), err)
 		}
-		if err := u.nodeRepo.Update(ctx, release.NodeID, map[string]interface{}{
+	}
+
+	for _, nodeID := range docNodeIDs {
+		if err := u.nodeRepo.Update(ctx, nodeID, map[string]interface{}{
 			"rag_info": domain.RagInfo{
 				Status:  consts.NodeRagStatusPending,
 				Message: "queued for reindex",
 			},
 		}); err != nil {
 			u.logger.Error("update node rag pending failed",
-				log.String("node_id", release.NodeID),
-				log.Error(err))
-		}
-		queued++
-	}
-
-	if failed > 0 {
-		if recreateDataset && queued == 0 && oldDatasetID != "" {
-			if restoreErr := u.repo.UpdateDatasetID(ctx, kbID, oldDatasetID); restoreErr != nil {
-				u.logger.Error("restore old dataset id after enqueue failure failed", log.Error(restoreErr))
-			}
-		}
-		return queued, fmt.Errorf("failed to queue %d document(s) for rag reindex (queued %d): %w", failed, queued, firstErr)
-	}
-
-	if recreateDataset && oldDatasetID != "" && oldDatasetID != kb.DatasetID {
-		if err := u.rag.DeleteKnowledgeBase(ctx, oldDatasetID); err != nil {
-			u.logger.Warn("delete old dataset after reindex enqueue failed",
-				log.String("old_dataset_id", oldDatasetID),
+				log.String("node_id", nodeID),
 				log.Error(err))
 		}
 	}
 
 	u.logger.Info("rag reindex queued",
 		log.String("kb_id", kbID),
-		log.String("dataset_id", kb.DatasetID),
-		log.Int("queued", queued))
-	return queued, nil
+		log.String("target_dataset_id", targetDatasetID),
+		log.Int("queued", len(docNodeIDs)))
+	return len(docNodeIDs), nil
 }

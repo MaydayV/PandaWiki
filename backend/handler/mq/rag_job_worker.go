@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/chaitin/panda-wiki/config"
+	"github.com/chaitin/panda-wiki/domain"
 	"github.com/chaitin/panda-wiki/log"
 	pgRepo "github.com/chaitin/panda-wiki/repo/pg"
 )
@@ -130,13 +131,29 @@ func (w *RAGJobWorker) processOne(ctx context.Context, workerID string) bool {
 		return false
 	}
 
-	if err := w.handler.ProcessVectorRequest(ctx, req); err != nil {
+	jobCtx := domain.WithRagJobLease(ctx, domain.RagJobLease{
+		JobID:    job.ID,
+		WorkerID: workerID,
+		Attempts: job.Attempts,
+	})
+	if err := w.handler.ProcessVectorRequest(jobCtx, req); err != nil {
+		markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if errors.Is(err, pgRepo.ErrRagJobOwnershipLost) {
+			w.logger.Warn("rag job ownership lost during processing, skip state update",
+				log.String("job_id", job.ID),
+				log.String("worker_id", workerID))
+			return true
+		}
+		if errors.Is(err, pgRepo.ErrRagJobDeferred) {
+			if deferErr := w.repo.RequeueDeferred(markCtx, job.ID, workerID, job.Attempts); deferErr != nil && !errors.Is(deferErr, pgRepo.ErrRagJobOwnershipLost) {
+				w.logger.Error("requeue deferred rag job failed", log.String("job_id", job.ID), log.Error(deferErr))
+			}
+			return true
+		}
 		w.logger.Error("process rag job failed",
 			log.String("job_id", job.ID),
 			log.Error(err))
-		// 状态落库不能继承已取消的 ctx（否则 mark 失败、任务卡 processing 直到
-		// reaper 回收），脱离父级取消但保留 trace 值
-		markCtx := context.WithoutCancel(ctx)
 		if markErr := w.repo.MarkFailed(markCtx, job.ID, workerID, job.Attempts, job.MaxAttempts, err); markErr != nil {
 			if errors.Is(markErr, pgRepo.ErrRagJobOwnershipLost) {
 				w.logger.Warn("rag job ownership lost before marking failed", log.String("job_id", job.ID), log.String("worker_id", workerID))
@@ -147,7 +164,9 @@ func (w *RAGJobWorker) processOne(ctx context.Context, workerID string) bool {
 		return true
 	}
 
-	if err := w.repo.MarkDone(context.WithoutCancel(ctx), job.ID, workerID, job.Attempts); err != nil {
+	doneCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := w.repo.MarkDone(doneCtx, job.ID, workerID, job.Attempts); err != nil {
 		if errors.Is(err, pgRepo.ErrRagJobOwnershipLost) {
 			w.logger.Warn("rag job ownership lost before marking done", log.String("job_id", job.ID), log.String("worker_id", workerID))
 		} else {

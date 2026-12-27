@@ -38,16 +38,18 @@ type GitHubSyncSetting struct {
 	Repo    string `json:"repo"`   // owner/repo
 	Branch  string `json:"branch"` // 默认 main
 	// Token 加密存储，API 响应不回传明文；HasToken 告知前端是否已配置
-	Token                  string     `json:"token"`
-	HasToken               bool       `json:"has_token"`
-	IntervalMinutes        int        `json:"interval_minutes"`                   // 0 = 仅手动同步
-	DeleteOrphans          bool       `json:"delete_orphans"`                     // 仓库删除的文件是否同步删除节点（默认 false）
-	AutoPublish            bool       `json:"auto_publish"`                       // 同步后自动发布（触发 RAG 向量更新）
-	AutoTranslateLanguages []string   `json:"auto_translate_languages,omitempty"` // 同步后自动增量 AI 翻译的目标语种
-	LastSyncAt             *time.Time `json:"last_sync_at,omitempty"`
-	LastSyncResult         string     `json:"last_sync_result,omitempty"` // 最近一次同步摘要/错误
-	LastCommitSHA          string     `json:"last_commit_sha,omitempty"`  // 最近一次完全成功的分支 HEAD commit SHA
-	LastSyncHasPendingWork bool       `json:"last_sync_has_pending_work,omitempty"`
+	Token                     string     `json:"token"`
+	HasToken                  bool       `json:"has_token"`
+	IntervalMinutes           int        `json:"interval_minutes"`                   // 0 = 仅手动同步
+	DeleteOrphans             bool       `json:"delete_orphans"`                     // 仓库删除的文件是否同步删除节点（默认 false）
+	AutoPublish               bool       `json:"auto_publish"`                       // 同步后自动发布（触发 RAG 向量更新）
+	AutoTranslateLanguages    []string   `json:"auto_translate_languages,omitempty"` // 同步后自动增量 AI 翻译的目标语种
+	LastSyncAt                *time.Time `json:"last_sync_at,omitempty"`
+	LastSyncResult            string     `json:"last_sync_result,omitempty"` // 最近一次同步摘要/错误
+	LastCommitSHA             string     `json:"last_commit_sha,omitempty"`  // 最近一次完全成功的分支 HEAD commit SHA
+	LastSyncHasPendingWork    bool       `json:"last_sync_has_pending_work,omitempty"`
+	LastSyncHasPendingPublish bool       `json:"last_sync_has_pending_publish,omitempty"`
+	ConfigVersion             int64      `json:"config_version,omitempty"` // 每次 SaveConfig 递增，防旧同步覆盖新配置状态（F12）
 }
 
 // GitHubSyncResult 是一次 git 同步的执行结果

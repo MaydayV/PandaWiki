@@ -191,7 +191,7 @@ func createApp() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	ragmqHandler, err := mq2.NewRAGMQHandler(configConfig, logger, ragService, nodeRepository, knowledgeBaseRepository, llmUsecase, modelUsecase)
+	ragmqHandler, err := mq2.NewRAGMQHandler(configConfig, logger, ragService, nodeRepository, knowledgeBaseRepository, ragJobRepository, llmUsecase, modelUsecase)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +205,7 @@ func createApp() (*App, error) {
 		Handlers:          apiHandlers,
 		ShareHandlers:     shareHandler,
 		GitHubSyncUsecase: gitHubSyncUsecase,
+		ModelUsecase:      modelUsecase,
 		Config:            configConfig,
 		Logger:            logger,
 		Telemetry:         client,
@@ -222,6 +223,7 @@ type App struct {
 	Handlers          *v1.APIHandlers
 	ShareHandlers     *share.ShareHandler
 	GitHubSyncUsecase *usecase.GitHubSyncUsecase
+	ModelUsecase      *usecase.ModelUsecase
 	Config            *config.Config
 	Logger            *log.Logger
 	Telemetry         *telemetry.Client

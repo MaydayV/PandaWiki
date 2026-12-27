@@ -115,6 +115,10 @@ func (u *GitHubSyncUsecase) SaveConfig(ctx context.Context, kbID string, req *do
 		req.LastSyncResult = existing.LastSyncResult
 		req.LastCommitSHA = existing.LastCommitSHA
 		req.LastSyncHasPendingWork = existing.LastSyncHasPendingWork
+		req.LastSyncHasPendingPublish = existing.LastSyncHasPendingPublish
+		req.ConfigVersion = existing.ConfigVersion + 1
+	} else {
+		req.ConfigVersion = 1
 	}
 
 	rawToken := strings.TrimSpace(req.Token)
@@ -189,35 +193,44 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		}()
 	}
 
+	// F14：RunSync 统一强制短于 Redis 锁 TTL（10m）的硬超时（5m），避免手动同步长尾超过锁过期后并发写删。
+	syncCtx, syncCancel := context.WithTimeout(ctx, githubSyncRunTimeout)
+	defer syncCancel()
+
 	start := time.Now()
 	result := &domain.GitHubSyncResult{}
 
 	token := utils.DecryptSecret(cfg.Token)
 	client := githubsync.NewClient(token)
 
-	// 0. 快速检查分支 HEAD commit SHA：与上次成功同步一致且无待处理/失败标记时 0 成本跳过
-	headSHA, headErr := client.GetBranchHeadSHA(ctx, cfg.Repo, cfg.Branch)
+	// 0. 锁定目标分支的不可变 HEAD commit SHA：全程按 headSHA 拉树/正文/图片，消除跨 commit 错配（F13）。
+	headSHA, headErr := client.GetBranchHeadSHA(syncCtx, cfg.Repo, cfg.Branch)
 	if headErr != nil {
-		u.logger.Warn("fetch branch head sha failed, falling back to full tree sync",
-			log.String("kb_id", cfg.KBID),
-			log.Error(headErr))
-	} else if headSHA != "" && cfg.LastCommitSHA == headSHA && !cfg.LastSyncHasPendingWork {
+		u.recordSyncFailure(syncCtx, cfg, headErr, start)
+		return nil, headErr
+	}
+	if headSHA == "" {
+		err := fmt.Errorf("empty branch head sha for %s@%s", cfg.Repo, cfg.Branch)
+		u.recordSyncFailure(syncCtx, cfg, err, start)
+		return nil, err
+	}
+	if cfg.LastCommitSHA == headSHA && !cfg.LastSyncHasPendingWork && !cfg.LastSyncHasPendingPublish {
 		result.Duration = time.Since(start).Round(time.Millisecond).String()
 		shortSHA := headSHA
 		if len(shortSHA) > 8 {
 			shortSHA = shortSHA[:8]
 		}
 		summary := fmt.Sprintf("up-to-date @ %s (%s)", shortSHA, result.Duration)
-		if err := u.repo.UpdateSyncStatus(ctx, cfg.KBID, time.Now(), summary, headSHA, false); err != nil {
+		if err := u.repo.UpdateSyncStatus(syncCtx, cfg.KBID, cfg.ConfigVersion, time.Now(), summary, headSHA, false, false); err != nil {
 			u.logger.Error("save up-to-date sync status failed", log.Error(err))
 		}
 		return result, nil
 	}
 
-	// 1. 拉取仓库文件树
-	tree, err := client.GetTree(ctx, cfg.Repo, cfg.Branch)
+	// 1. 按不可变 headSHA 拉取仓库文件树（F13）
+	tree, err := client.GetTree(syncCtx, cfg.Repo, headSHA)
 	if err != nil {
-		u.recordSyncFailure(ctx, cfg, err, start)
+		u.recordSyncFailure(syncCtx, cfg, err, start)
 		return nil, err
 	}
 
@@ -236,7 +249,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	sort.Strings(mdPaths)
 
 	// 2. 已同步节点映射（文档以仓库路径为键，目录以 folder:<navID>/<dir> 为键防跨栏目碰撞）
-	synced, err := u.repo.GetSyncedNodes(ctx, cfg.KBID, cfg.Repo)
+	synced, err := u.repo.GetSyncedNodes(syncCtx, cfg.KBID, cfg.Repo)
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +275,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	}
 
 	// 3. 现有 nav 列表（按名称匹配复用）
-	existingNavs, err := u.navRepo.GetList(ctx, cfg.KBID)
+	existingNavs, err := u.navRepo.GetList(syncCtx, cfg.KBID)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +294,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 			return id, nil
 		}
 		nav := &domain.Nav{ID: uuid.NewString(), KbID: cfg.KBID, Name: name}
-		if err := u.navRepo.Create(ctx, nav, nil); err != nil {
+		if err := u.navRepo.Create(syncCtx, nav, nil); err != nil {
 			return "", fmt.Errorf("create nav %q failed: %w", name, err)
 		}
 		navByName[name] = nav.ID
@@ -289,7 +302,8 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	}
 
 	changedNodeIDs := make([]string, 0)
-	changedDocNodeIDs := make([]string, 0)
+	translateTargets := make(map[string]string) // nodeID -> optional sourceContentKey
+	targetLangs := utils.UniqueLanguages(cfg.AutoTranslateLanguages)
 
 	// getOrCreateFolders 按目录链取/建文件夹节点，返回最深一级的 parent 节点 id
 	getOrCreateFolders := func(ctx context.Context, dir, navID string) (string, error) {
@@ -328,7 +342,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		return parentID, nil
 	}
 
-	// 4. 筛选变更文件（F11：同时校验 md SHA、关联图片 SHA 与待发布态），并发拉取文件与转存图片（errgroup 上限 4）
+	// 4. 筛选变更文件（F10/F11：同时校验 md SHA、关联图片 SHA、待发布态与缺失译文语种），并发拉取（errgroup 上限 4）
 	type fetchSlot struct {
 		mdPath string
 		sha    string
@@ -339,12 +353,16 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	for _, mdPath := range mdPaths {
 		entry := treeByPath[mdPath]
 		if existing, ok := syncedByPath[mdPath]; ok {
-			skip, needsPublishOnly := shouldSkipSyncedFile(existing, entry.SHA, treeByPath, cfg.AutoPublish)
-			if skip {
+			decision := evaluateSyncedFileSkip(existing, entry.SHA, treeByPath, cfg.AutoPublish, targetLangs)
+			if decision.skipFetch {
 				result.Skipped++
-				if needsPublishOnly && existing.ID != "" {
+				if decision.needsPublish && existing.ID != "" {
 					changedNodeIDs = append(changedNodeIDs, existing.ID)
-					changedDocNodeIDs = append(changedDocNodeIDs, existing.ID)
+				}
+				if decision.needsTranslate && existing.ID != "" {
+					if _, exists := translateTargets[existing.ID]; !exists {
+						translateTargets[existing.ID] = ""
+					}
 				}
 				continue
 			}
@@ -353,12 +371,12 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	}
 
 	if len(toFetch) > 0 {
-		g, gCtx := errgroup.WithContext(ctx)
+		g, gCtx := errgroup.WithContext(syncCtx)
 		g.SetLimit(githubSyncMaxConc)
 		for i := range toFetch {
 			idx := i
 			g.Go(func() error {
-				prepared, prepErr := u.prepareSyncDoc(gCtx, client, cfg, toFetch[idx].mdPath, toFetch[idx].sha, treeByPath, sharedImageCache)
+				prepared, prepErr := u.prepareSyncDoc(gCtx, client, cfg, headSHA, toFetch[idx].mdPath, toFetch[idx].sha, treeByPath, sharedImageCache)
 				toFetch[idx].doc = prepared
 				toFetch[idx].err = prepErr
 				return nil // 单文件失败不取消同批其他文件拉取
@@ -367,15 +385,24 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		_ = g.Wait()
 	}
 
+	if err := syncCtx.Err(); err != nil {
+		u.recordSyncFailure(ctx, cfg, fmt.Errorf("github sync timed out before db persistence: %w", err), start)
+		return nil, err
+	}
+
 	// 按确定性顺序落盘 DB，保证栏目/目录创建无并发竞争
 	for _, slot := range toFetch {
+		if err := syncCtx.Err(); err != nil {
+			u.recordSyncFailure(ctx, cfg, fmt.Errorf("github sync aborted due to timeout: %w", err), start)
+			return nil, err
+		}
 		if slot.err != nil {
 			result.Failed++
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", slot.mdPath, slot.err))
 			u.logger.Error("sync md file failed", log.String("path", slot.mdPath), log.Error(slot.err))
 			continue
 		}
-		nodeID, changed, err := u.persistPreparedSyncDoc(ctx, cfg, slot.doc, getOrCreateNav, getOrCreateFolders, syncedByPath, result)
+		nodeID, changed, err := u.persistPreparedSyncDoc(syncCtx, cfg, slot.doc, len(targetLangs) > 0, getOrCreateNav, getOrCreateFolders, syncedByPath, result)
 		if err != nil {
 			result.Failed++
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", slot.mdPath, err))
@@ -384,20 +411,24 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		}
 		if changed && nodeID != "" {
 			changedNodeIDs = append(changedNodeIDs, nodeID)
-			changedDocNodeIDs = append(changedDocNodeIDs, nodeID)
+			translateTargets[nodeID] = pgrepo.NodeSourceContentKey(slot.doc.title, slot.doc.content, "")
 		}
 	}
 
 	// 5. 孤儿删除（git 为唯一真源，且开关开启时）：删除与 PG rag_jobs 清理同事务落盘
 	if cfg.DeleteOrphans {
 		for p, n := range syncedByPath {
+			if err := syncCtx.Err(); err != nil {
+				u.recordSyncFailure(ctx, cfg, fmt.Errorf("github sync aborted before orphan delete: %w", err), start)
+				return nil, err
+			}
 			if strings.HasPrefix(p, "folder:") || n.Type != int(domain.NodeTypeDocument) {
 				continue
 			}
 			if _, ok := currentPaths[p]; ok {
 				continue
 			}
-			if _, err := u.nodeRepo.DeleteAndEnqueueRagDelete(ctx, cfg.KBID, []string{n.ID}); err != nil {
+			if _, err := u.nodeRepo.DeleteAndEnqueueRagDelete(syncCtx, cfg.KBID, []string{n.ID}); err != nil {
 				result.Failed++
 				result.Errors = append(result.Errors, fmt.Sprintf("delete %s: %v", p, err))
 				continue
@@ -407,39 +438,49 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		}
 	}
 
-	// 6. 自动发布：将本次新建/更新的变更节点走一次 KB release（或孤儿删除时刷新快照），触发 RAG 向量更新
+	// 6. 自动发布：包含本次变更、本次删除或上次纯删除留下的待发布标记（F10）
 	publishFailed := false
-	if cfg.AutoPublish && (len(changedNodeIDs) > 0 || result.Deleted > 0) {
-		sort.Strings(changedNodeIDs)
-		if _, err := u.kbUsecase.CreateKBRelease(ctx, &domain.CreateKBReleaseReq{
-			KBID:    cfg.KBID,
-			Message: fmt.Sprintf("GitHub sync (%s)", trigger),
-			Tag:     time.Now().Format("github-20060102-150405"),
-			NodeIDs: changedNodeIDs,
-		}, "github_sync"); err != nil {
+	needPublish := cfg.AutoPublish && (len(changedNodeIDs) > 0 || result.Deleted > 0 || cfg.LastSyncHasPendingPublish)
+	if needPublish {
+		if err := syncCtx.Err(); err != nil {
 			publishFailed = true
-			u.logger.Error("auto publish after sync failed", log.Error(err))
-			result.Errors = append(result.Errors, fmt.Sprintf("auto publish: %v", err))
+			result.Errors = append(result.Errors, fmt.Sprintf("auto publish aborted: %v", err))
+		} else {
+			sort.Strings(changedNodeIDs)
+			uniqueChanged := slices.Compact(changedNodeIDs)
+			if _, err := u.kbUsecase.CreateKBRelease(syncCtx, &domain.CreateKBReleaseReq{
+				KBID:    cfg.KBID,
+				Message: fmt.Sprintf("GitHub sync (%s)", trigger),
+				Tag:     time.Now().Format("github-20060102-150405"),
+				NodeIDs: uniqueChanged,
+			}, "github_sync"); err != nil {
+				publishFailed = true
+				u.logger.Error("auto publish after sync failed", log.Error(err))
+				result.Errors = append(result.Errors, fmt.Sprintf("auto publish: %v", err))
+			}
 		}
 	}
 
-	// 7. 自动增量 AI 翻译：将变更文档按 rag_jobs 异步入队（原文 content hash 幂等，翻完按需自动发布并建双语索引）
+	// 7. 自动增量 AI 翻译：将变更文档及缺失目标语种的既有文档入队（携带源版本 key，F10/F11）
 	translateEnqueueFailed := false
-	targetLangs := utils.UniqueLanguages(cfg.AutoTranslateLanguages)
-	if len(targetLangs) > 0 && len(changedDocNodeIDs) > 0 {
-		sort.Strings(changedDocNodeIDs)
-		uniqueDocIDs := slices.Compact(changedDocNodeIDs)
-		translateReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(uniqueDocIDs))
-		for _, nodeID := range uniqueDocIDs {
+	if len(targetLangs) > 0 && len(translateTargets) > 0 {
+		docIDs := make([]string, 0, len(translateTargets))
+		for id := range translateTargets {
+			docIDs = append(docIDs, id)
+		}
+		sort.Strings(docIDs)
+		translateReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(docIDs))
+		for _, nodeID := range docIDs {
 			translateReqs = append(translateReqs, &domain.NodeReleaseVectorRequest{
-				KBID:            cfg.KBID,
-				NodeID:          nodeID,
-				Action:          "translate",
-				TargetLanguages: targetLangs,
-				AutoPublish:     cfg.AutoPublish,
+				KBID:             cfg.KBID,
+				NodeID:           nodeID,
+				Action:           "translate",
+				TargetLanguages:  targetLangs,
+				AutoPublish:      cfg.AutoPublish,
+				SourceContentKey: translateTargets[nodeID],
 			})
 		}
-		if err := u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, translateReqs); err != nil {
+		if err := u.ragRepo.AsyncUpdateNodeReleaseVector(syncCtx, translateReqs); err != nil {
 			translateEnqueueFailed = true
 			u.logger.Error("enqueue auto-translate jobs after github sync failed", log.Error(err))
 			result.Errors = append(result.Errors, fmt.Sprintf("auto translate enqueue: %v", err))
@@ -452,7 +493,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	if !hasPendingWork {
 		committedSHA = headSHA
 	}
-	u.recordSyncSuccess(ctx, cfg, result, committedSHA, hasPendingWork)
+	u.recordSyncSuccess(ctx, cfg, result, committedSHA, hasPendingWork, publishFailed)
 	return result, nil
 }
 
@@ -492,18 +533,26 @@ func (c *syncImageCache) Set(key, val string) {
 	c.mu.Unlock()
 }
 
-// shouldSkipSyncedFile 判断已同步文件是否可以跳过拉取（F11）：
+type syncedFileSkipDecision struct {
+	skipFetch      bool
+	needsPublish   bool
+	needsTranslate bool
+}
+
+// evaluateSyncedFileSkip 判断已同步文件是否可以跳过拉取（F10/F11）：
 // 1) md blob SHA 变化 → 不可跳过
 // 2) 引用的任意图片 blob SHA 变化或被删除 → 不可跳过（避免仅换图被误跳过）
 // 3) 开启 autoPublish 且节点仍未处于 Published（上次发布失败）→ 跳过拉取但纳入本次发布
-func shouldSkipSyncedFile(
+// 4) 配置了自动翻译目标语种且节点缺少任一目标语种译文 → 跳过拉取但补入翻译队列（F10）
+func evaluateSyncedFileSkip(
 	existing pgrepo.GitHubSyncedNode,
 	entrySHA string,
 	treeByPath map[string]githubsync.TreeEntry,
 	autoPublish bool,
-) (skip bool, needsPublishOnly bool) {
+	targetTranslateLangs []string,
+) syncedFileSkipDecision {
 	if existing.SHA == "" || existing.SHA != entrySHA {
-		return false, false
+		return syncedFileSkipDecision{}
 	}
 	if len(existing.ImagesJSON) > 0 {
 		var imgs map[string]string
@@ -517,27 +566,63 @@ func shouldSkipSyncedFile(
 				imgSHA := cacheKey[sep+1:]
 				entry, ok := treeByPath[imgPath]
 				if !ok || entry.SHA != imgSHA {
-					return false, false
+					return syncedFileSkipDecision{}
 				}
 			}
 		}
 	}
+
+	decision := syncedFileSkipDecision{skipFetch: true}
 	if autoPublish && existing.Status != int(domain.NodeStatusPublished) {
-		return true, true
+		decision.needsPublish = true
 	}
-	return true, false
+	if len(targetTranslateLangs) > 0 {
+		existingLangs := make(map[string]domain.NodeTranslationContent)
+		if len(existing.TranslationsJSON) > 0 {
+			var raw map[string]domain.NodeTranslationContent
+			if err := json.Unmarshal(existing.TranslationsJSON, &raw); err == nil {
+				for lang, tr := range raw {
+					if code := utils.NormalizeLanguageCode(lang); code != "" {
+						existingLangs[code] = tr
+					}
+				}
+			}
+		}
+		for _, target := range targetTranslateLangs {
+			code := utils.NormalizeLanguageCode(target)
+			if code == "" {
+				continue
+			}
+			tr, ok := existingLangs[code]
+			if !ok || (strings.TrimSpace(tr.Name) == "" && strings.TrimSpace(tr.Content) == "") {
+				decision.needsTranslate = true
+				break
+			}
+		}
+	}
+	return decision
 }
 
-// prepareSyncDoc 并发安全地完成单文件的网络拉取、front-matter 解析与图片转存。
+func shouldSkipSyncedFile(
+	existing pgrepo.GitHubSyncedNode,
+	entrySHA string,
+	treeByPath map[string]githubsync.TreeEntry,
+	autoPublish bool,
+) (skip bool, needsPublishOnly bool) {
+	d := evaluateSyncedFileSkip(existing, entrySHA, treeByPath, autoPublish, nil)
+	return d.skipFetch, d.needsPublish
+}
+
+// prepareSyncDoc 并发安全地按固定 commitRef（headSHA）完成单文件的网络拉取、front-matter 解析与图片转存（F13）。
 func (u *GitHubSyncUsecase) prepareSyncDoc(
 	ctx context.Context,
 	client *githubsync.Client,
 	cfg *domain.GitHubSyncSetting,
-	mdPath, sha string,
+	commitRef, mdPath, sha string,
 	treeByPath map[string]githubsync.TreeEntry,
 	imageCache *syncImageCache,
 ) (*preparedSyncDoc, error) {
-	raw, err := client.GetRaw(ctx, cfg.Repo, cfg.Branch, mdPath, githubMaxFileSize)
+	raw, err := client.GetRaw(ctx, cfg.Repo, commitRef, mdPath, githubMaxFileSize)
 	if err != nil {
 		return nil, err
 	}
@@ -577,15 +662,14 @@ func (u *GitHubSyncUsecase) prepareSyncDoc(
 			}
 		}
 
-		img, err := client.GetRaw(ctx, cfg.Repo, cfg.Branch, repoImagePath, githubMaxFileSize)
+		// F13：图片下载或上传失败必须报错阻塞该文件标记为已同步，禁止把失败图片静默当成功跳过。
+		img, err := client.GetRaw(ctx, cfg.Repo, commitRef, repoImagePath, githubMaxFileSize)
 		if err != nil {
-			u.logger.Warn("sync image failed, keep original link", log.String("image", repoImagePath), log.Error(err))
-			continue
+			return nil, fmt.Errorf("sync image %s failed: %w", repoImagePath, err)
 		}
 		key, err := u.fileUsecase.UploadFileFromBytes(ctx, cfg.KBID, path.Base(repoImagePath), img)
 		if err != nil {
-			u.logger.Warn("upload synced image failed", log.String("image", repoImagePath), log.Error(err))
-			continue
+			return nil, fmt.Errorf("upload synced image %s failed: %w", repoImagePath, err)
 		}
 		staticURL := "/static-file/" + key
 		if cacheKey != "" {
@@ -628,6 +712,7 @@ func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
 	ctx context.Context,
 	cfg *domain.GitHubSyncSetting,
 	prepared *preparedSyncDoc,
+	clearStaleTranslations bool,
 	getOrCreateNav func(string) (string, error),
 	getOrCreateFolders func(context.Context, string, string) (string, error),
 	syncedByPath map[string]pgrepo.GitHubSyncedNode,
@@ -653,16 +738,17 @@ func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
 	existing, hasExisting := syncedByPath[prepared.mdPath]
 	if hasExisting && existing.Type == int(domain.NodeTypeDocument) {
 		if err := u.nodeRepo.UpdateNodeContent(ctx, &domain.UpdateNodeReq{
-			ID:          existing.ID,
-			KBID:        cfg.KBID,
-			NavId:       &navID,
-			ParentID:    &parentID,
-			Name:        &prepared.title,
-			Content:     &prepared.content,
-			Emoji:       &prepared.emoji,
-			ContentType: &contentType,
-			Position:    prepared.order,
-			GitHubSync:  syncInfo,
+			ID:                existing.ID,
+			KBID:              cfg.KBID,
+			NavId:             &navID,
+			ParentID:          &parentID,
+			Name:              &prepared.title,
+			Content:           &prepared.content,
+			Emoji:             &prepared.emoji,
+			ContentType:       &contentType,
+			Position:          prepared.order,
+			GitHubSync:        syncInfo,
+			ClearTranslations: clearStaleTranslations,
 		}, "github_sync"); err != nil {
 			return "", false, fmt.Errorf("update node failed: %w", err)
 		}
@@ -705,24 +791,28 @@ func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
 	return nodeID, true, nil
 }
 
-// recordSyncSuccess 回写成功状态
-func (u *GitHubSyncUsecase) recordSyncSuccess(ctx context.Context, cfg *domain.GitHubSyncSetting, result *domain.GitHubSyncResult, committedSHA string, hasPendingWork bool) {
+// recordSyncSuccess 回写成功状态（使用独立短超时上下文，不继承可能已耗尽的同步超时，并携带 ConfigVersion 防覆盖并发配置）
+func (u *GitHubSyncUsecase) recordSyncSuccess(ctx context.Context, cfg *domain.GitHubSyncSetting, result *domain.GitHubSyncResult, committedSHA string, hasPendingWork, hasPendingPublish bool) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	now := time.Now()
 	summary := fmt.Sprintf("created=%d updated=%d skipped=%d deleted=%d failed=%d (%s)",
 		result.Created, result.Updated, result.Skipped, result.Deleted, result.Failed, result.Duration)
 	if len(result.Errors) > 0 {
 		summary += " errors: " + strings.Join(result.Errors, "; ")
 	}
-	if err := u.repo.UpdateSyncStatus(ctx, cfg.KBID, now, summary, committedSHA, hasPendingWork); err != nil {
+	if err := u.repo.UpdateSyncStatus(saveCtx, cfg.KBID, cfg.ConfigVersion, now, summary, committedSHA, hasPendingWork, hasPendingPublish); err != nil {
 		u.logger.Error("save sync result failed", log.Error(err))
 	}
 }
 
 // recordSyncFailure 回写失败状态
 func (u *GitHubSyncUsecase) recordSyncFailure(ctx context.Context, cfg *domain.GitHubSyncSetting, syncErr error, start time.Time) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	now := time.Now()
 	summary := fmt.Sprintf("failed after %s: %v", time.Since(start).Round(time.Millisecond), syncErr)
-	if err := u.repo.UpdateSyncStatus(ctx, cfg.KBID, now, summary, "", true); err != nil {
+	if err := u.repo.UpdateSyncStatus(saveCtx, cfg.KBID, cfg.ConfigVersion, now, summary, "", true, cfg.LastSyncHasPendingPublish); err != nil {
 		u.logger.Error("save sync failure failed", log.Error(err))
 	}
 }

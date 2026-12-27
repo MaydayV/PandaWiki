@@ -77,9 +77,18 @@ func (r *GitHubSyncRepo) SaveSetting(ctx context.Context, kbID string, cfg *doma
 	})
 }
 
-// UpdateSyncStatus 在事务中基于最新配置记录仅回写同步时间、结果及 commit/pending 状态，
-// 避免并发保存的新配置被同步前的旧快照覆盖。
-func (r *GitHubSyncRepo) UpdateSyncStatus(ctx context.Context, kbID string, lastSyncAt time.Time, lastSyncResult string, lastCommitSHA string, hasPendingWork bool) error {
+// UpdateSyncStatus 在事务中基于最新配置记录回写同步时间、结果及 commit/pending 状态；
+// 若同步期间配置已被并发保存（ConfigVersion 变化），则绝不用旧同步的 HEAD/pending 覆盖新配置（F12）。
+func (r *GitHubSyncRepo) UpdateSyncStatus(
+	ctx context.Context,
+	kbID string,
+	expectedConfigVersion int64,
+	lastSyncAt time.Time,
+	lastSyncResult string,
+	lastCommitSHA string,
+	hasPendingWork bool,
+	hasPendingPublish bool,
+) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var setting domain.Setting
 		err := tx.Table("settings").
@@ -99,10 +108,13 @@ func (r *GitHubSyncRepo) UpdateSyncStatus(ctx context.Context, kbID string, last
 		cfg.KBID = kbID
 		cfg.LastSyncAt = &lastSyncAt
 		cfg.LastSyncResult = lastSyncResult
-		if lastCommitSHA != "" {
-			cfg.LastCommitSHA = lastCommitSHA
+		if cfg.ConfigVersion == expectedConfigVersion {
+			if lastCommitSHA != "" {
+				cfg.LastCommitSHA = lastCommitSHA
+			}
+			cfg.LastSyncHasPendingWork = hasPendingWork
+			cfg.LastSyncHasPendingPublish = hasPendingPublish
 		}
-		cfg.LastSyncHasPendingWork = hasPendingWork
 		value, err := json.Marshal(&cfg)
 		if err != nil {
 			return fmt.Errorf("marshal github sync setting failed: %w", err)
@@ -115,22 +127,23 @@ func (r *GitHubSyncRepo) UpdateSyncStatus(ctx context.Context, kbID string, last
 
 // GitHubSyncedNode 是已建立同步映射的节点摘要
 type GitHubSyncedNode struct {
-	ID         string `gorm:"column:id"`
-	Name       string `gorm:"column:name"`
-	NavId      string `gorm:"column:nav_id"`
-	ParentID   string `gorm:"column:parent_id"`
-	Path       string `gorm:"column:path"`
-	SHA        string `gorm:"column:sha"`
-	Type       int    `gorm:"column:type"`
-	Status     int    `gorm:"column:status"`
-	ImagesJSON []byte `gorm:"column:images_json"`
+	ID               string `gorm:"column:id"`
+	Name             string `gorm:"column:name"`
+	NavId            string `gorm:"column:nav_id"`
+	ParentID         string `gorm:"column:parent_id"`
+	Path             string `gorm:"column:path"`
+	SHA              string `gorm:"column:sha"`
+	Type             int    `gorm:"column:type"`
+	Status           int    `gorm:"column:status"`
+	ImagesJSON       []byte `gorm:"column:images_json"`
+	TranslationsJSON []byte `gorm:"column:translations_json"`
 }
 
 // GetSyncedNodes 返回该 KB 下全部建立了 github_sync 映射的节点（文档与目录）
 func (r *GitHubSyncRepo) GetSyncedNodes(ctx context.Context, kbID, repoFullName string) ([]GitHubSyncedNode, error) {
 	var nodes []GitHubSyncedNode
 	err := r.db.WithContext(ctx).Model(&domain.Node{}).
-		Select("id, name, nav_id, parent_id, type, status, meta->'github_sync'->>'path' as path, meta->'github_sync'->>'sha' as sha, meta->'github_sync'->'images' as images_json").
+		Select("id, name, nav_id, parent_id, type, status, meta->'github_sync'->>'path' as path, meta->'github_sync'->>'sha' as sha, meta->'github_sync'->'images' as images_json, meta->'translations' as translations_json").
 		Where("kb_id = ? AND meta->'github_sync'->>'repo' = ?", kbID, repoFullName).
 		Find(&nodes).Error
 	if err != nil {

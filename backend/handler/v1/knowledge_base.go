@@ -629,6 +629,9 @@ func (h *KnowledgeBaseHandler) CreateKBRelease(c echo.Context) error {
 	if err := c.Validate(req); err != nil {
 		return h.NewResponseWithError(c, "validate request body failed", err)
 	}
+	if authKBID := middleware.AuthorizedKBID(c); authKBID != "" && authKBID != req.KBID {
+		return h.NewResponseWithError(c, "kb_id does not match authorized knowledge base", nil)
+	}
 
 	id, err := h.usecase.CreateKBRelease(ctx, req, authInfo.UserId)
 	if err != nil {

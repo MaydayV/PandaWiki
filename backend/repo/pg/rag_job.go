@@ -17,7 +17,28 @@ import (
 var (
 	ErrNoRagJob            = errors.New("no rag job available")
 	ErrRagJobOwnershipLost = errors.New("rag job ownership lost")
+	ErrRagJobDeferred      = errors.New("rag job deferred awaiting prerequisites")
 )
+
+// AssertLeaseTx 校验当前作业在事务内仍归属本 worker 与本轮 attempt（F5）。
+func AssertLeaseTx(tx *gorm.DB, lease domain.RagJobLease) error {
+	if lease.JobID == "" || lease.WorkerID == "" || lease.Attempts <= 0 {
+		return nil
+	}
+	var id string
+	err := tx.Raw(`
+SELECT id FROM rag_jobs
+WHERE id = ? AND status = ? AND locked_by = ? AND attempts = ?
+FOR SHARE
+`, lease.JobID, domain.RagJobStatusProcessing, lease.WorkerID, lease.Attempts).Scan(&id).Error
+	if err != nil {
+		return err
+	}
+	if id == "" {
+		return ErrRagJobOwnershipLost
+	}
+	return nil
+}
 
 type RagJobRepository struct {
 	db     *pg.DB
@@ -132,6 +153,50 @@ func (r *RagJobRepository) MarkDone(ctx context.Context, jobID, workerID string,
 
 func (r *RagJobRepository) MarkFailed(ctx context.Context, jobID, workerID string, attempts, maxAttempts int, jobErr error) error {
 	return r.markFailed(ctx, jobID, workerID, attempts, maxAttempts, jobErr)
+}
+
+// RequeueDeferred 用于 switch_dataset 等等待前置 upsert 完成的任务：不消耗重试次数（回退 attempts），
+// 设置短暂退避后重新入队等待下一次调度（F6）。
+func (r *RagJobRepository) RequeueDeferred(ctx context.Context, jobID, workerID string, attempts int) error {
+	result := r.db.WithContext(ctx).Model(&domain.RagJob{}).
+		Where("id = ? AND status = ? AND locked_by = ? AND attempts = ?",
+			jobID, domain.RagJobStatusProcessing, workerID, attempts).
+		Updates(map[string]interface{}{
+			"status":     domain.RagJobStatusPending,
+			"attempts":   gorm.Expr("GREATEST(attempts - 1, 0)"),
+			"locked_by":  "",
+			"locked_at":  gorm.Expr("NOW()"),
+			"updated_at": gorm.Expr("NOW()"),
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrRagJobOwnershipLost
+	}
+	return nil
+}
+
+// CountRebuildUpsertJobs 统计指定 request_id + kb_id 下仍在运行（pending/processing）和已失败的 upsert 任务数（F6）。
+func (r *RagJobRepository) CountRebuildUpsertJobs(ctx context.Context, requestID, kbID string) (active int64, failed int64, err error) {
+	type agg struct {
+		Active int64
+		Failed int64
+	}
+	var row agg
+	err = r.db.WithContext(ctx).Raw(`
+SELECT
+    COUNT(*) FILTER (WHERE status IN ('pending', 'processing')) AS active,
+    COUNT(*) FILTER (WHERE status = 'failed') AS failed
+FROM rag_jobs
+WHERE payload->>'request_id' = ?
+  AND payload->>'kb_id' = ?
+  AND payload->>'action' = 'upsert'
+`, requestID, kbID).Scan(&row).Error
+	if err != nil {
+		return 0, 0, err
+	}
+	return row.Active, row.Failed, nil
 }
 
 func (r *RagJobRepository) PurgeDone(ctx context.Context, before time.Time) (int64, error) {

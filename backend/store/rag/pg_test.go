@@ -102,3 +102,105 @@ func TestDetectQueryLanguageAndRewritePrompt(t *testing.T) {
 	assert.Equal(t, "", detectQueryLanguage("12345"))
 	assert.Contains(t, pgRewritePrompt, "preserve the exact language")
 }
+
+func TestToPgTagsArrayNeverNil(t *testing.T) {
+	arr := toPgTagsArray(nil)
+	val, err := arr.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "{}", val)
+}
+
+func TestToPgGroupArraysDistinguishOpenClosedAndPartialACL(t *testing.T) {
+	// nil = Open/Public -> '{}'
+	openArr := toPgDocumentGroupArray(nil)
+	openVal, err := openArr.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "{}", openVal)
+
+	// non-nil empty = Closed / empty Partial -> '{-1}'
+	closedArr := toPgDocumentGroupArray([]int{})
+	closedVal, err := closedArr.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "{-1}", closedVal)
+
+	// specific groups -> '{2,5}'
+	partialArr := toPgDocumentGroupArray([]int{2, -1, 5})
+	partialVal, err := partialArr.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "{2,5}", partialVal)
+
+	// user groups: strip negative/sentinel IDs and never nil
+	userEmpty := toPgUserGroupArray(nil)
+	userEmptyVal, err := userEmpty.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "{}", userEmptyVal)
+
+	userSpoof := toPgUserGroupArray([]int{-1, 0, 7})
+	userSpoofVal, err := userSpoof.Value()
+	require.NoError(t, err)
+	assert.Equal(t, "{7}", userSpoofVal)
+}
+
+func TestCombinePreferredAndFallbackRescuesStrongDefaultOverWeakTranslations(t *testing.T) {
+	weakTranslated := make([]chunkCandidate, 10)
+	for i := range weakTranslated {
+		weakTranslated[i] = chunkCandidate{
+			ID:         fmt.Sprintf("weak-tr-%d", i),
+			DocID:      fmt.Sprintf("doc-tr-%d", i),
+			Content:    "weak translation",
+			Similarity: 0.12,
+		}
+	}
+	strongDefault := []chunkCandidate{
+		{ID: "strong-src", DocID: "doc-src", Content: "exact source match", Similarity: 0.85},
+	}
+
+	merged := combinePreferredAndFallback(weakTranslated, strongDefault, 0.2, 10)
+	require.NotEmpty(t, merged)
+	assert.Equal(t, "strong-src", merged[0].ID)
+}
+
+type stubManualModelProvider struct {
+	manualEmbedding *domain.Model
+	manualRerank    *domain.Model
+}
+
+func (s *stubManualModelProvider) GetModelByType(_ context.Context, modelType domain.ModelType) (*domain.Model, error) {
+	if modelType == domain.ModelTypeEmbedding {
+		return s.manualEmbedding, nil
+	}
+	return s.manualRerank, nil
+}
+
+func (s *stubManualModelProvider) GetChatModel(_ context.Context) (*domain.Model, error) {
+	return nil, nil
+}
+
+func TestPGRAGColdStartRestoresAutoModeModels(t *testing.T) {
+	s := &PGRAG{
+		activeModels: map[domain.ModelType]*domain.Model{},
+		models: &stubManualModelProvider{
+			manualEmbedding: &domain.Model{Model: "manual-emb", Provider: "openai"},
+			manualRerank:    &domain.Model{Model: "manual-rerank", Provider: "openai"},
+		},
+		loadModeSettingFn: func(_ context.Context) (*domain.ModelModeSetting, error) {
+			return &domain.ModelModeSetting{
+				Mode:               "auto",
+				AutoModeAPIKey:     "sk-auto",
+				AutoModeProvider:   domain.ModelProviderBaiZhiCloudModelStore,
+				AutoModeAPIBaseURL: "https://custom.auto/v1",
+			}, nil
+		},
+	}
+
+	emb, err := s.resolveModel(context.Background(), domain.ModelTypeEmbedding)
+	require.NoError(t, err)
+	assert.Equal(t, "sk-auto", emb.APIKey)
+	assert.Equal(t, "https://custom.auto/v1", emb.BaseURL)
+	assert.NotEqual(t, "manual-emb", emb.Model)
+
+	rr, err := s.resolveModel(context.Background(), domain.ModelTypeRerank)
+	require.NoError(t, err)
+	assert.Equal(t, "sk-auto", rr.APIKey)
+	assert.NotEqual(t, "manual-rerank", rr.Model)
+}

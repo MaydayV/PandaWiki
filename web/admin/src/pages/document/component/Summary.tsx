@@ -26,13 +26,15 @@ const Summary = ({ open, data, kb_id, onClose, refresh }: SummaryProps) => {
   const sseClientRef = useRef<SSEClient<StreamSummaryEvent> | null>(null);
 
   const createSummary = () => {
+    const previousSummary = summary;
+    sseClientRef.current?.unsubscribe();
     setGenerating(true);
     setSummary('');
-    sseClientRef.current?.unsubscribe();
     sseClientRef.current = createNodeSummaryStream({
       onComplete: () => setGenerating(false),
       onError: error => {
         setGenerating(false);
+        setSummary(previousSummary);
         message.error(error.message || '生成摘要失败');
       },
     });
@@ -44,8 +46,13 @@ const Summary = ({ open, data, kb_id, onClose, refresh }: SummaryProps) => {
           setSummary(prev => prev + (event.content || ''));
           return;
         }
+        if (event.type === 'done') {
+          setGenerating(false);
+          return;
+        }
         if (event.type === 'error') {
           setGenerating(false);
+          setSummary(previousSummary);
           message.error(event.content || event.error || '生成摘要失败');
           sseClientRef.current?.unsubscribe();
         }

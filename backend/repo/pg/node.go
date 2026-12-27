@@ -2,6 +2,7 @@ package pg
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,22 @@ import (
 	"github.com/chaitin/panda-wiki/store/pg"
 	"github.com/chaitin/panda-wiki/utils"
 )
+
+var (
+	ErrNodeSummaryConflict    = errors.New("node content or summary changed concurrently")
+	ErrStaleTranslationSource = errors.New("node source content changed before translation merge")
+)
+
+// NodeSourceContentKey 生成节点原文（标题/正文/摘要）的稳定哈希，供翻译任务在落盘前校验源版本未漂移（F11）。
+func NodeSourceContentKey(name, content, summary string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(name))
+	_, _ = h.Write([]byte("\x00"))
+	_, _ = h.Write([]byte(content))
+	_, _ = h.Write([]byte("\x00"))
+	_, _ = h.Write([]byte(summary))
+	return fmt.Sprintf("src:%x", h.Sum(nil))
+}
 
 type NodeRepository struct {
 	db     *pg.DB
@@ -234,15 +251,18 @@ func (r *NodeRepository) UpdateNodeContent(ctx context.Context, req *domain.Upda
 		updateMap["editor_id"] = userId
 
 		// Compare and update Name
+		sourceChanged := false
 		if req.Name != nil && *req.Name != currentNode.Name {
 			updateMap["name"] = *req.Name
 			updateStatus = true
+			sourceChanged = true
 		}
 
 		// Compare and update Content
 		if req.Content != nil && *req.Content != currentNode.Content {
 			updateMap["content"] = *req.Content
 			updateStatus = true
+			sourceChanged = true
 		}
 
 		if req.NavId != nil && *req.NavId != currentNode.NavId {
@@ -264,8 +284,8 @@ func (r *NodeRepository) UpdateNodeContent(ctx context.Context, req *domain.Upda
 		}
 
 		// Handle multiple meta field updates
-		if req.Emoji != nil || req.Summary != nil || req.ContentType != nil || req.GitHubSync != nil {
-			metaExpr := "meta"
+		if req.Emoji != nil || req.Summary != nil || req.ContentType != nil || req.GitHubSync != nil || (req.ClearTranslations && sourceChanged) {
+			metaExpr := "COALESCE(meta, '{}'::jsonb)"
 			var args []any
 			metaUpdated := false
 
@@ -302,6 +322,12 @@ func (r *NodeRepository) UpdateNodeContent(ctx context.Context, req *domain.Upda
 				}
 				metaExpr = "jsonb_set(" + metaExpr + ", '{github_sync}', ?::jsonb, true)"
 				args = append(args, string(syncBytes))
+				metaUpdated = true
+			}
+
+			if req.ClearTranslations && sourceChanged {
+				// 原文变更时清理已过期的自动译文与翻译幂等键，避免旧译文残留在线（F11）。
+				metaExpr = "(" + metaExpr + " - 'translations' - 'last_translate_content_key')"
 				metaUpdated = true
 			}
 
@@ -1163,13 +1189,52 @@ func (r *NodeRepository) UpdateNodeSummary(ctx context.Context, kbID, nodeID, su
 		metaExpr = "jsonb_set(" + metaExpr + ", '{last_summary_request_id}', to_jsonb(?::text))"
 		args = append(args, requestID)
 	}
-	return r.db.WithContext(ctx).
+	result := r.db.WithContext(ctx).
 		Model(&domain.Node{}).
 		Where("kb_id = ? AND id = ?", kbID, nodeID).
 		Updates(map[string]any{
 			"meta":   gorm.Expr(metaExpr, args...),
 			"status": gorm.Expr("CASE WHEN status = ? THEN ? ELSE status END", domain.NodeStatusPublished, domain.NodeStatusDraft),
-		}).Error
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
+// UpdateNodeSummaryIfMatch 在回写摘要前核对节点正文与原摘要未被并发修改，并检查 RowsAffected（F21）。
+func (r *NodeRepository) UpdateNodeSummaryIfMatch(
+	ctx context.Context,
+	kbID, nodeID, expectedContent, expectedSummary, summary, contentKey, requestID string,
+) error {
+	metaExpr := "jsonb_set(COALESCE(meta, '{}'::jsonb), '{summary}', to_jsonb(?::text))"
+	args := []any{summary}
+	if contentKey != "" {
+		metaExpr = "jsonb_set(" + metaExpr + ", '{last_summary_content_key}', to_jsonb(?::text))"
+		args = append(args, contentKey)
+	}
+	if requestID != "" {
+		metaExpr = "jsonb_set(" + metaExpr + ", '{last_summary_request_id}', to_jsonb(?::text))"
+		args = append(args, requestID)
+	}
+	result := r.db.WithContext(ctx).
+		Model(&domain.Node{}).
+		Where("kb_id = ? AND id = ? AND content = ? AND COALESCE(meta->>'summary', '') = ?",
+			kbID, nodeID, expectedContent, expectedSummary).
+		Updates(map[string]any{
+			"meta":   gorm.Expr(metaExpr, args...),
+			"status": gorm.Expr("CASE WHEN status = ? THEN ? ELSE status END", domain.NodeStatusPublished, domain.NodeStatusDraft),
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrNodeSummaryConflict
+	}
+	return nil
 }
 
 func (r *NodeRepository) UpdateNodeReleaseVectorState(ctx context.Context, id, contentKey, requestID string) error {
@@ -1258,122 +1323,278 @@ func (r *NodeRepository) CreateNodeReleasesAndEnqueueRagJobs(ctx context.Context
 }
 
 func (r *NodeRepository) createNodeReleases(ctx context.Context, kbID, userId string, nodeIDs []string, enqueueRagJobs bool) ([]string, error) {
-	releaseIDs := make([]string, 0)
+	var releaseIDs []string
 	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var updatedNodes []*domain.Node
-		if err := tx.Model(&domain.Node{}).
-			Where("kb_id = ?", kbID).
-			Where("id IN ?", nodeIDs).
-			Clauses(clause.Locking{Strength: "UPDATE"}).
-			Find(&updatedNodes).Error; err != nil {
-			return err
-		}
-		if len(updatedNodes) == 0 {
-			return nil
-		}
-
-		nodeIDList := lo.Map(updatedNodes, func(node *domain.Node, _ int) string {
-			return node.ID
-		})
-		if err := tx.Model(&domain.Node{}).
-			Where("kb_id = ?", kbID).
-			Where("id IN ?", nodeIDList).
-			Update("status", domain.NodeStatusPublished).Error; err != nil {
-			return err
-		}
-
-		previousReleaseByNodeID := make(map[string]string)
-		var previousReleases []*domain.NodeRelease
-		if err := tx.Model(&domain.NodeRelease{}).
-			Select("DISTINCT ON (node_id) id, node_id").
-			Where("kb_id = ?", kbID).
-			Where("node_id IN ?", nodeIDList).
-			Order("node_id, updated_at DESC, id DESC").
-			Find(&previousReleases).Error; err != nil {
-			return err
-		}
-		for _, previousRelease := range previousReleases {
-			previousReleaseByNodeID[previousRelease.NodeID] = previousRelease.ID
-		}
-
-		nodeReleases := make([]*domain.NodeRelease, len(updatedNodes))
-		nodeReleaseAudits := make([]*domain.NodeReleaseAudit, 0, len(updatedNodes))
-		for i, updatedNode := range updatedNodes {
-			// create node release
-			nodeRelease := &domain.NodeRelease{
-				ID:          uuid.New().String(),
-				KBID:        kbID,
-				PublisherId: userId,
-				EditorId:    updatedNode.EditorId,
-				NodeID:      updatedNode.ID,
-				Type:        updatedNode.Type,
-				Name:        updatedNode.Name,
-				Meta:        updatedNode.Meta,
-				Content:     updatedNode.Content,
-				ParentID:    updatedNode.ParentID,
-				Position:    updatedNode.Position,
-				CreatedAt:   updatedNode.CreatedAt,
-				UpdatedAt:   time.Now(),
-			}
-			nodeReleases[i] = nodeRelease
-			releaseIDs = append(releaseIDs, nodeRelease.ID)
-
-			targetVersion := nodeRelease.ID
-			var sourceVersion *string
-			if previousReleaseID, ok := previousReleaseByNodeID[updatedNode.ID]; ok && previousReleaseID != "" {
-				previousReleaseIDCopy := previousReleaseID
-				sourceVersion = &previousReleaseIDCopy
-			}
-			detail, err := json.Marshal(map[string]any{
-				"release_id":      nodeRelease.ID,
-				"node_release_id": nodeRelease.ID,
-				"node_id":         updatedNode.ID,
-				"editor_id":       updatedNode.EditorId,
-				"publisher_id":    userId,
-				"source": map[string]any{
-					"flow": "CreateNodeReleases",
-				},
-			})
-			if err != nil {
-				return err
-			}
-			nodeReleaseAudits = append(nodeReleaseAudits, &domain.NodeReleaseAudit{
-				KBID:           kbID,
-				NodeID:         updatedNode.ID,
-				Action:         domain.NodeReleaseAuditActionPublish,
-				OperatorUserID: userId,
-				SourceVersion:  sourceVersion,
-				TargetVersion:  &targetVersion,
-				Detail:         detail,
-			})
-		}
-
-		if err := tx.CreateInBatches(&nodeReleases, 100).Error; err != nil {
-			return err
-		}
-		if err := tx.CreateInBatches(nodeReleaseAudits, 100).Error; err != nil {
-			return err
-		}
-		if enqueueRagJobs && len(releaseIDs) > 0 {
-			requestID := uuid.NewString()
-			ragReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(releaseIDs))
-			for _, releaseID := range releaseIDs {
-				ragReqs = append(ragReqs, &domain.NodeReleaseVectorRequest{
-					KBID:          kbID,
-					NodeReleaseID: releaseID,
-					Action:        "upsert",
-					RequestID:     requestID,
-				})
-			}
-			if err := EnqueueRagJobsTx(tx, ragReqs); err != nil {
-				return err
-			}
-		}
-		return nil
+		var err error
+		releaseIDs, err = createNodeReleasesTx(tx, kbID, userId, nodeIDs, enqueueRagJobs)
+		return err
 	}); err != nil {
 		return nil, err
 	}
 	return releaseIDs, nil
+}
+
+// createNodeReleasesTx 在调用方事务内完成节点发布、release/audit 写入及可选 rag_jobs 入队（F4 共用）。
+func createNodeReleasesTx(tx *gorm.DB, kbID, userId string, nodeIDs []string, enqueueRagJobs bool) ([]string, error) {
+	releaseIDs := make([]string, 0)
+	var updatedNodes []*domain.Node
+	if err := tx.Model(&domain.Node{}).
+		Where("kb_id = ?", kbID).
+		Where("id IN ?", nodeIDs).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Find(&updatedNodes).Error; err != nil {
+		return nil, err
+	}
+	if len(updatedNodes) == 0 {
+		return releaseIDs, nil
+	}
+
+	nodeIDList := lo.Map(updatedNodes, func(node *domain.Node, _ int) string {
+		return node.ID
+	})
+	if err := tx.Model(&domain.Node{}).
+		Where("kb_id = ?", kbID).
+		Where("id IN ?", nodeIDList).
+		Update("status", domain.NodeStatusPublished).Error; err != nil {
+		return nil, err
+	}
+
+	previousReleaseByNodeID := make(map[string]string)
+	var previousReleases []*domain.NodeRelease
+	if err := tx.Model(&domain.NodeRelease{}).
+		Select("DISTINCT ON (node_id) id, node_id").
+		Where("kb_id = ?", kbID).
+		Where("node_id IN ?", nodeIDList).
+		Order("node_id, updated_at DESC, id DESC").
+		Find(&previousReleases).Error; err != nil {
+		return nil, err
+	}
+	for _, previousRelease := range previousReleases {
+		previousReleaseByNodeID[previousRelease.NodeID] = previousRelease.ID
+	}
+
+	nodeReleases := make([]*domain.NodeRelease, len(updatedNodes))
+	nodeReleaseAudits := make([]*domain.NodeReleaseAudit, 0, len(updatedNodes))
+	for i, updatedNode := range updatedNodes {
+		nodeRelease := &domain.NodeRelease{
+			ID:          uuid.New().String(),
+			KBID:        kbID,
+			PublisherId: userId,
+			EditorId:    updatedNode.EditorId,
+			NodeID:      updatedNode.ID,
+			Type:        updatedNode.Type,
+			Name:        updatedNode.Name,
+			Meta:        updatedNode.Meta,
+			Content:     updatedNode.Content,
+			ParentID:    updatedNode.ParentID,
+			Position:    updatedNode.Position,
+			CreatedAt:   updatedNode.CreatedAt,
+			UpdatedAt:   time.Now(),
+		}
+		nodeReleases[i] = nodeRelease
+		releaseIDs = append(releaseIDs, nodeRelease.ID)
+
+		targetVersion := nodeRelease.ID
+		var sourceVersion *string
+		if previousReleaseID, ok := previousReleaseByNodeID[updatedNode.ID]; ok && previousReleaseID != "" {
+			previousReleaseIDCopy := previousReleaseID
+			sourceVersion = &previousReleaseIDCopy
+		}
+		detail, err := json.Marshal(map[string]any{
+			"release_id":      nodeRelease.ID,
+			"node_release_id": nodeRelease.ID,
+			"node_id":         updatedNode.ID,
+			"editor_id":       updatedNode.EditorId,
+			"publisher_id":    userId,
+			"source": map[string]any{
+				"flow": "CreateNodeReleases",
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		nodeReleaseAudits = append(nodeReleaseAudits, &domain.NodeReleaseAudit{
+			KBID:           kbID,
+			NodeID:         updatedNode.ID,
+			Action:         domain.NodeReleaseAuditActionPublish,
+			OperatorUserID: userId,
+			SourceVersion:  sourceVersion,
+			TargetVersion:  &targetVersion,
+			Detail:         detail,
+		})
+	}
+
+	if err := tx.CreateInBatches(&nodeReleases, 100).Error; err != nil {
+		return nil, err
+	}
+	if err := tx.CreateInBatches(nodeReleaseAudits, 100).Error; err != nil {
+		return nil, err
+	}
+	if enqueueRagJobs && len(releaseIDs) > 0 {
+		requestID := uuid.NewString()
+		ragReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(releaseIDs))
+		for _, releaseID := range releaseIDs {
+			ragReqs = append(ragReqs, &domain.NodeReleaseVectorRequest{
+				KBID:          kbID,
+				NodeReleaseID: releaseID,
+				Action:        "upsert",
+				RequestID:     requestID,
+			})
+		}
+		if err := EnqueueRagJobsTx(tx, ragReqs); err != nil {
+			return nil, err
+		}
+	}
+	return releaseIDs, nil
+}
+
+// CommitNodeReleaseUpsertParams 封装向量写入落库事务所需参数（F5）。
+type CommitNodeReleaseUpsertParams struct {
+	KBID            string
+	NodeID          string
+	NodeReleaseID   string
+	DocID           string
+	TargetDatasetID string
+	DedupeKey       string
+	RequestID       string
+	Lease           domain.RagJobLease
+	WriteChunksTx   func(tx *gorm.DB) error
+	DeleteOldTx     func(tx *gorm.DB, datasetID string, oldDocIDs []string) error
+}
+
+// CommitNodeReleaseUpsertTx 在单个短事务内：
+// 1) 校验 rag_jobs 租约仍归属当前 worker+attempt（失租立即放弃写库）；
+// 2) 校验 nodeReleaseID 仍为该节点最新版本（被新版覆盖时放弃写库，防旧慢任务回写污染新版）；
+// 3) 若写入活跃 dataset 则校验未切换，原子落盘新向量、更新 doc_id/幂等状态、清理旧版本向量并置 rag_info=Succeeded。
+func (r *NodeRepository) CommitNodeReleaseUpsertTx(ctx context.Context, p CommitNodeReleaseUpsertParams) (superseded bool, err error) {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := AssertLeaseTx(tx, p.Lease); err != nil {
+			return err
+		}
+
+		// 锁 node 行串行化同节点的版本状态与向量切换
+		var node domain.Node
+		if err := tx.Model(&domain.Node{}).
+			Select("id").
+			Where("id = ? AND kb_id = ?", p.NodeID, p.KBID).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&node).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				superseded = true
+				return nil
+			}
+			return err
+		}
+
+		var latestID string
+		if err := tx.Model(&domain.NodeRelease{}).
+			Where("node_id = ?", p.NodeID).
+			Order("updated_at DESC, id DESC").
+			Limit(1).
+			Pluck("id", &latestID).Error; err != nil {
+			return err
+		}
+		if latestID != p.NodeReleaseID {
+			superseded = true
+			return nil
+		}
+
+		var kb domain.KnowledgeBase
+		if err := tx.Model(&domain.KnowledgeBase{}).
+			Select("id, dataset_id").
+			Where("id = ?", p.KBID).
+			First(&kb).Error; err != nil {
+			return err
+		}
+
+		if p.WriteChunksTx != nil {
+			if err := p.WriteChunksTx(tx); err != nil {
+				return err
+			}
+		}
+
+		if err := tx.Model(&domain.NodeRelease{}).
+			Omit("updated_at").
+			Where("id = ?", p.NodeReleaseID).
+			Update("doc_id", p.DocID).Error; err != nil {
+			return err
+		}
+
+		// 仅向当前活跃 dataset 写入时清理旧 release 向量；向 staging 新 dataset 重建时不动旧活跃索引（F6）。
+		if kb.DatasetID == p.TargetDatasetID && p.DeleteOldTx != nil {
+			type oldReleaseRow struct {
+				ID    string `gorm:"column:id"`
+				DocID string `gorm:"column:doc_id"`
+			}
+			var rows []oldReleaseRow
+			if err := tx.Model(&domain.NodeRelease{}).
+				Where("node_id = ?", p.NodeID).
+				Where("id != ?", p.NodeReleaseID).
+				Where("updated_at <= (SELECT updated_at FROM node_releases WHERE id = ?)", p.NodeReleaseID).
+				Where("doc_id != ''").
+				Clauses(clause.Locking{Strength: "UPDATE"}).
+				Select("id, doc_id").
+				Find(&rows).Error; err != nil {
+				return err
+			}
+			if len(rows) > 0 {
+				oldReleaseIDs := make([]string, 0, len(rows))
+				oldDocIDs := make([]string, 0, len(rows))
+				for _, row := range rows {
+					oldReleaseIDs = append(oldReleaseIDs, row.ID)
+					if row.DocID != "" && row.DocID != p.DocID {
+						oldDocIDs = append(oldDocIDs, row.DocID)
+					}
+				}
+				oldDocIDs = lo.Uniq(oldDocIDs)
+				if len(oldDocIDs) > 0 {
+					if err := p.DeleteOldTx(tx, kb.DatasetID, oldDocIDs); err != nil {
+						return err
+					}
+				}
+				if err := tx.Model(&domain.NodeRelease{}).
+					Where("id IN ?", oldReleaseIDs).
+					Omit("updated_at").
+					Update("doc_id", "").Error; err != nil {
+					return err
+				}
+			}
+		}
+
+		metaExpr := "COALESCE(meta, '{}'::jsonb)"
+		args := make([]any, 0, 2)
+		if p.DedupeKey != "" {
+			metaExpr = "jsonb_set(" + metaExpr + ", '{last_vector_content_key}', to_jsonb(?::text))"
+			args = append(args, p.DedupeKey)
+		}
+		if p.RequestID != "" {
+			metaExpr = "jsonb_set(" + metaExpr + ", '{last_vector_request_id}', to_jsonb(?::text))"
+			args = append(args, p.RequestID)
+		}
+		if len(args) > 0 {
+			if err := tx.Model(&domain.NodeRelease{}).
+				Omit("updated_at").
+				Where("id = ?", p.NodeReleaseID).
+				Updates(map[string]any{"meta": gorm.Expr(metaExpr, args...)}).Error; err != nil {
+				return err
+			}
+		}
+
+		if err := tx.Model(&domain.Node{}).
+			Where("id = ? AND kb_id = ?", p.NodeID, p.KBID).
+			Updates(map[string]any{
+				"rag_info": domain.RagInfo{
+					Status:   consts.NodeRagStatusSucceeded,
+					Message:  "indexed in pgvector",
+					SyncedAt: time.Now(),
+				},
+			}).Error; err != nil {
+			return err
+		}
+
+		return nil
+	})
+	return superseded, err
 }
 
 // CleanupOldNodeDocIDs 在同一事务内锁定旧版本 release、执行向量清理回调 deleteFn，
@@ -1987,17 +2208,18 @@ func (r *NodeRepository) MergeNodeTranslations(
 	newTranslations map[string]domain.NodeTranslationContent,
 	overwrite bool,
 ) (domain.NodeMeta, domain.NodeStatus, []string, error) {
-	return r.MergeNodeTranslationsWithContentKey(ctx, kbID, nodeID, userID, newTranslations, overwrite, "")
+	return r.MergeNodeTranslationsWithContentKey(ctx, kbID, nodeID, userID, newTranslations, overwrite, "", "")
 }
 
-// MergeNodeTranslationsWithContentKey 在 MergeNodeTranslations 基础上可选记录翻译幂等内容键，
-// 供异步自动翻译任务去重（原文未变化时不重复调用 LLM）。
+// MergeNodeTranslationsWithContentKey 在 MergeNodeTranslations 基础上可选校验源内容版本与记录幂等键（F11）。
+// 若 expectedSourceKey 非空且当前原文已变更，则返回 ErrStaleTranslationSource 拒绝覆写。
 func (r *NodeRepository) MergeNodeTranslationsWithContentKey(
 	ctx context.Context,
 	kbID, nodeID, userID string,
 	newTranslations map[string]domain.NodeTranslationContent,
 	overwrite bool,
 	translateContentKey string,
+	expectedSourceKey string,
 ) (domain.NodeMeta, domain.NodeStatus, []string, error) {
 	var mergedMeta domain.NodeMeta
 	var finalStatus domain.NodeStatus
@@ -2010,6 +2232,10 @@ func (r *NodeRepository) MergeNodeTranslationsWithContentKey(
 			Clauses(clause.Locking{Strength: "UPDATE"}).
 			First(&current).Error; err != nil {
 			return err
+		}
+
+		if expectedSourceKey != "" && NodeSourceContentKey(current.Name, current.Content, current.Meta.Summary) != expectedSourceKey {
+			return ErrStaleTranslationSource
 		}
 
 		normalized := make(map[string]domain.NodeTranslationContent, len(current.Meta.Translations)+len(newTranslations))

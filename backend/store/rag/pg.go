@@ -2,6 +2,7 @@ package rag
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -29,14 +30,18 @@ import (
 )
 
 const (
-	pgVectorTopK         = 30
-	pgVectorRetrieveK    = 10
-	pgEmbeddingBatchSize = 16
-	pgHybridRRFK         = 60.0
-	pgRewritePrompt      = "Rewrite the user's latest question into a standalone search query using the conversation history. Strictly preserve the exact language of the user's latest question (do not translate between Chinese and English or any other language). Output only the rewritten query with no explanation."
+	pgVectorTopK            = 30
+	pgVectorRetrieveK       = 10
+	pgEmbeddingBatchSize    = 16
+	pgInsertChunkBatchSize  = 500
+	pgHybridRRFK            = 60.0
+	closedAnswerableGroupID = int64(-1)
+	pgRewritePrompt         = "Rewrite the user's latest question into a standalone search query using the conversation history. Strictly preserve the exact language of the user's latest question (do not translate between Chinese and English or any other language). Output only the rewritten query with no explanation."
 )
 
-type ragChunkRow struct {
+// RagChunkRow maps to the rag_chunks table; exported so transactional callers (F5) can prepare
+// chunks/embeddings outside the DB transaction and commit them atomically with lease verification.
+type RagChunkRow struct {
 	ID        string          `gorm:"column:id;primaryKey"`
 	DatasetID string          `gorm:"column:dataset_id"`
 	DocID     string          `gorm:"column:doc_id"`
@@ -48,7 +53,7 @@ type ragChunkRow struct {
 	Seq       int             `gorm:"column:seq"`
 }
 
-func (ragChunkRow) TableName() string { return "rag_chunks" }
+func (RagChunkRow) TableName() string { return "rag_chunks" }
 
 type chunkCandidate struct {
 	ID         string
@@ -71,6 +76,8 @@ type PGRAG struct {
 	activeModels map[domain.ModelType]*domain.Model
 	// embedBatchFn overrides modelkit embedding calls in unit tests.
 	embedBatchFn func(ctx context.Context, model *domain.Model, texts []string) ([][]float32, error)
+	// loadModeSettingFn allows unit tests to supply persisted model_mode without a live DB.
+	loadModeSettingFn func(ctx context.Context) (*domain.ModelModeSetting, error)
 }
 
 func NewPGRAG(config *config.Config, logger *log.Logger, db *storepg.DB, models ModelProvider) (*PGRAG, error) {
@@ -92,7 +99,14 @@ func (s *PGRAG) CreateKnowledgeBase(ctx context.Context) (string, error) {
 }
 
 func (s *PGRAG) DeleteKnowledgeBase(ctx context.Context, datasetID string) error {
-	return s.db.WithContext(ctx).Where("dataset_id = ?", datasetID).Delete(&ragChunkRow{}).Error
+	return s.DeleteKnowledgeBaseTx(s.db.WithContext(ctx), datasetID)
+}
+
+func (s *PGRAG) DeleteKnowledgeBaseTx(tx *gorm.DB, datasetID string) error {
+	if datasetID == "" {
+		return nil
+	}
+	return tx.Where("dataset_id = ?", datasetID).Delete(&RagChunkRow{}).Error
 }
 
 func (s *PGRAG) DeleteRecords(ctx context.Context, datasetID string, docIDs []string) error {
@@ -106,16 +120,51 @@ func (s *PGRAG) DeleteRecordsTx(tx *gorm.DB, datasetID string, docIDs []string) 
 	}
 	return tx.
 		Where("dataset_id = ? AND doc_id IN ?", datasetID, docIDs).
-		Delete(&ragChunkRow{}).Error
+		Delete(&RagChunkRow{}).Error
+}
+
+// toPgDocumentGroupArray encodes document answerable ACL into rag_chunks.group_ids:
+// - nil slice: Open/Public -> '{}' (matches every user)
+// - non-nil empty slice: Closed / empty Partial -> '{-1}' (matches no user, F3)
+// - positive IDs: Partial allowed groups -> '{id1,id2,...}'
+func toPgDocumentGroupArray(groupIDs []int) pq.Int64Array {
+	if groupIDs == nil {
+		return pq.Int64Array{}
+	}
+	out := make(pq.Int64Array, 0, len(groupIDs))
+	for _, id := range groupIDs {
+		if id > 0 {
+			out = append(out, int64(id))
+		}
+	}
+	if len(out) == 0 {
+		return pq.Int64Array{closedAnswerableGroupID}
+	}
+	return out
+}
+
+// toPgUserGroupArray encodes a querying user's auth group IDs as a non-nil array of positive IDs.
+func toPgUserGroupArray(groupIDs []int) pq.Int64Array {
+	out := make(pq.Int64Array, 0, len(groupIDs))
+	for _, id := range groupIDs {
+		if id > 0 {
+			out = append(out, int64(id))
+		}
+	}
+	return out
+}
+
+// toPgTagsArray guarantees a non-nil pq.StringArray so TEXT[] NOT NULL DEFAULT '{}' never receives SQL NULL (F1).
+func toPgTagsArray(tags []string) pq.StringArray {
+	out := make(pq.StringArray, len(tags))
+	copy(out, tags)
+	return out
 }
 
 func (s *PGRAG) UpdateDocumentGroupIDs(ctx context.Context, datasetID string, docID string, groupIds []int) error {
-	groupArray := make(pq.Int64Array, len(groupIds))
-	for i, id := range groupIds {
-		groupArray[i] = int64(id)
-	}
+	groupArray := toPgDocumentGroupArray(groupIds)
 	return s.db.WithContext(ctx).
-		Model(&ragChunkRow{}).
+		Model(&RagChunkRow{}).
 		Where("dataset_id = ? AND doc_id = ?", datasetID, docID).
 		Update("group_ids", groupArray).Error
 }
@@ -148,11 +197,13 @@ func (s *PGRAG) prepareMarkdownChunks(raw string) ([]string, error) {
 	return chunks, nil
 }
 
-func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (string, error) {
+// PrepareUpsertRows runs HTML->MD conversion, chunking, batched embedding, and vector dimension
+// validation completely outside any DB transaction.
+func (s *PGRAG) PrepareUpsertRows(ctx context.Context, req *UpsertRecordsRequest) ([]RagChunkRow, error) {
 	primaryLang := utils.NormalizeLanguageCode(req.Lang)
 	primaryChunks, err := s.prepareMarkdownChunks(req.Content)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	drafts := make([]chunkDraft, 0, len(primaryChunks))
@@ -181,7 +232,7 @@ func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (s
 			}
 			trChunks, err := s.prepareMarkdownChunks(trContent)
 			if err != nil {
-				return "", fmt.Errorf("prepare translation chunks (%s): %w", lang, err)
+				return nil, fmt.Errorf("prepare translation chunks (%s): %w", lang, err)
 			}
 			seenLang[lang] = struct{}{}
 			for i, c := range trChunks {
@@ -191,11 +242,7 @@ func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (s
 	}
 
 	if len(drafts) == 0 {
-		// Empty document: remove stale chunks if any.
-		if err := s.DeleteRecords(ctx, req.DatasetID, []string{req.DocID}); err != nil {
-			return "", err
-		}
-		return req.DocID, nil
+		return nil, nil
 	}
 
 	texts := make([]string, len(drafts))
@@ -203,26 +250,21 @@ func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (s
 		texts[i] = d.content
 	}
 
-	// Compute embeddings and validate dimensions outside the DB transaction so failures
-	// or dimension mismatches never delete existing indexed chunks.
 	embeddings, err := s.embedTexts(ctx, texts)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	groupArray := make(pq.Int64Array, len(req.GroupIDs))
-	for i, id := range req.GroupIDs {
-		groupArray[i] = int64(id)
-	}
-	tagArray := pq.StringArray(req.Tags)
+	groupArray := toPgDocumentGroupArray(req.GroupIDs)
+	tagArray := toPgTagsArray(req.Tags)
 
-	rows := make([]ragChunkRow, 0, len(drafts))
+	rows := make([]RagChunkRow, 0, len(drafts))
 	for i, d := range drafts {
 		vec, err := toPgVector(embeddings[i], s.embeddingDim)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		rows = append(rows, ragChunkRow{
+		rows = append(rows, RagChunkRow{
 			ID:        uuid.NewString(),
 			DatasetID: req.DatasetID,
 			DocID:     req.DocID,
@@ -234,16 +276,31 @@ func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (s
 			Seq:       d.seq,
 		})
 	}
+	return rows, nil
+}
 
-	// Atomically swap old chunks (across all languages of this doc) for new chunks in one short transaction.
-	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := s.DeleteRecordsTx(tx, req.DatasetID, []string{req.DocID}); err != nil {
-			return err
-		}
-		if err := tx.Create(&rows).Error; err != nil {
-			return fmt.Errorf("insert rag chunks failed: %w", err)
-		}
+// ReplaceDocChunksTx atomically deletes old chunks for docID and inserts new chunks in batches of 500 (F18).
+func (s *PGRAG) ReplaceDocChunksTx(tx *gorm.DB, datasetID, docID string, rows []RagChunkRow) error {
+	if err := s.DeleteRecordsTx(tx, datasetID, []string{docID}); err != nil {
+		return err
+	}
+	if len(rows) == 0 {
 		return nil
+	}
+	if err := tx.CreateInBatches(&rows, pgInsertChunkBatchSize).Error; err != nil {
+		return fmt.Errorf("insert rag chunks failed: %w", err)
+	}
+	return nil
+}
+
+func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (string, error) {
+	rows, err := s.PrepareUpsertRows(ctx, req)
+	if err != nil {
+		return "", err
+	}
+
+	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return s.ReplaceDocChunksTx(tx, req.DatasetID, req.DocID, rows)
 	}); err != nil {
 		return "", err
 	}
@@ -280,7 +337,7 @@ func (s *PGRAG) QueryRecords(ctx context.Context, req *QueryRecordsRequest) (str
 		preferredLang = detectQueryLanguage(rewritten)
 	}
 
-	candidates, err := s.searchHybridWithLangFallback(ctx, req.DatasetID, rewritten, vec, req.GroupIDs, preferredLang, pgVectorTopK)
+	candidates, err := s.searchHybridWithLangFallback(ctx, req.DatasetID, rewritten, vec, req.GroupIDs, preferredLang, req.SimilarityThreshold, pgVectorTopK)
 	if err != nil {
 		return rewritten, nil, err
 	}
@@ -336,7 +393,7 @@ func (s *PGRAG) ListDocuments(ctx context.Context, datasetID string, documentIDs
 	}
 	var rows []docAgg
 	if err := s.db.WithContext(ctx).
-		Model(&ragChunkRow{}).
+		Model(&RagChunkRow{}).
 		Select("doc_id, COUNT(*) as count").
 		Where("dataset_id = ? AND doc_id IN ?", datasetID, documentIDs).
 		Group("doc_id").
@@ -368,28 +425,14 @@ func (s *PGRAG) ListDocuments(ctx context.Context, datasetID string, documentIDs
 }
 
 func (s *PGRAG) GetDefaultEmbeddingModel(ctx context.Context) (*domain.Model, error) {
-	s.mu.RLock()
-	active := s.activeModels[domain.ModelTypeEmbedding]
-	s.mu.RUnlock()
-	if active != nil {
-		cp := *active
-		return &cp, nil
-	}
-	if s.models == nil {
-		return nil, nil
-	}
-	model, err := s.models.GetModelByType(ctx, domain.ModelTypeEmbedding)
+	model, err := s.resolveModel(ctx, domain.ModelTypeEmbedding)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	if model == nil {
-		return nil, nil
-	}
-	cp := *model
-	return &cp, nil
+	return model, nil
 }
 
 // ValidateEmbeddingDimension probes the target embedding model with a single short text
@@ -456,6 +499,41 @@ func (s *PGRAG) DeleteModel(ctx context.Context, model *domain.Model) error {
 	return nil
 }
 
+func resolveAutoEndpoint(provider domain.ModelProvider, customBaseURL string) (domain.ModelProvider, string) {
+	resolvedProvider := domain.ModelProviderBrandBaiZhiCloud
+	defaultURL := consts.AutoModeBaseURL
+	if provider == domain.ModelProviderBaiZhiCloudModelStore {
+		resolvedProvider = domain.ModelProviderBaiZhiCloudModelStore
+		defaultURL = consts.AutoModeModelStoreBaseURL
+	}
+	if custom := strings.TrimSpace(customBaseURL); custom != "" {
+		return resolvedProvider, custom
+	}
+	return resolvedProvider, defaultURL
+}
+
+func (s *PGRAG) loadPersistedModeSetting(ctx context.Context) (*domain.ModelModeSetting, error) {
+	if s.loadModeSettingFn != nil {
+		return s.loadModeSettingFn(ctx)
+	}
+	if s.db == nil {
+		return nil, nil
+	}
+	var setting domain.SystemSetting
+	if err := s.db.WithContext(ctx).Where("key = ?", consts.SystemSettingModelMode).First(&setting).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var cfg domain.ModelModeSetting
+	if err := json.Unmarshal(setting.Value, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// resolveModel 按运行态缓存 → 持久化自动模式配置（冷启动恢复，F7）→ 手动模型表顺序解析当前生效模型。
 func (s *PGRAG) resolveModel(ctx context.Context, modelType domain.ModelType) (*domain.Model, error) {
 	s.mu.RLock()
 	active := s.activeModels[modelType]
@@ -464,6 +542,28 @@ func (s *PGRAG) resolveModel(ctx context.Context, modelType domain.ModelType) (*
 		cp := *active
 		return &cp, nil
 	}
+
+	if modeCfg, err := s.loadPersistedModeSetting(ctx); err == nil &&
+		modeCfg != nil &&
+		modeCfg.Mode == consts.ModelSettingModeAuto &&
+		modeCfg.AutoModeAPIKey != "" {
+		modelName := consts.GetAutoModeDefaultModel(string(modelType))
+		if modelType == domain.ModelTypeChat && strings.TrimSpace(modeCfg.ChatModel) != "" {
+			modelName = strings.TrimSpace(modeCfg.ChatModel)
+		}
+		provider, baseURL := resolveAutoEndpoint(modeCfg.AutoModeProvider, modeCfg.AutoModeAPIBaseURL)
+		m := &domain.Model{
+			Model:    modelName,
+			Type:     modelType,
+			IsActive: true,
+			BaseURL:  baseURL,
+			APIKey:   modeCfg.AutoModeAPIKey,
+			Provider: provider,
+		}
+		_ = s.UpsertModel(ctx, m)
+		return m, nil
+	}
+
 	if s.models == nil {
 		return nil, fmt.Errorf("model provider is not configured")
 	}
@@ -551,7 +651,7 @@ func (s *PGRAG) embedTextsWithModel(ctx context.Context, model *domain.Model, te
 }
 
 func (s *PGRAG) rewriteQuery(ctx context.Context, history []*schema.Message, query string) (string, error) {
-	model, err := s.models.GetChatModel(ctx)
+	model, err := s.resolveModel(ctx, domain.ModelTypeChat)
 	if err != nil {
 		return query, err
 	}
@@ -592,13 +692,15 @@ func (s *PGRAG) hybridEnabled() bool {
 }
 
 // searchHybridWithLangFallback 优先按目标语种执行混合召回（Vector + Keyword RRF），
-// 当目标语种命中不足时优雅回退默认语种（lang = ”）补足候选集，确保未翻译文档仍可被检索。
+// 当目标语种满足相似度阈值的有效候选不足时，优雅补召回默认语种并按质量合并，
+// 避免 10 条弱译文阻塞强原文召回（F16）。
 func (s *PGRAG) searchHybridWithLangFallback(
 	ctx context.Context,
 	datasetID, query string,
 	queryVec pgvector.Vector,
 	groupIDs []int,
 	preferredLang string,
+	threshold float64,
 	limit int,
 ) ([]chunkCandidate, error) {
 	if preferredLang == "" {
@@ -616,7 +718,13 @@ func (s *PGRAG) searchHybridWithLangFallback(
 	if err != nil {
 		return nil, err
 	}
-	if len(preferred) >= pgVectorRetrieveK {
+	validPreferred := 0
+	for _, c := range preferred {
+		if threshold <= 0 || c.Similarity >= threshold {
+			validPreferred++
+		}
+	}
+	if validPreferred >= pgVectorRetrieveK {
 		return preferred, nil
 	}
 
@@ -624,7 +732,7 @@ func (s *PGRAG) searchHybridWithLangFallback(
 	if err != nil {
 		return nil, err
 	}
-	return mergeLangCandidates(preferred, fallback, limit), nil
+	return combinePreferredAndFallback(preferred, fallback, threshold, limit), nil
 }
 
 func (s *PGRAG) searchHybridForLang(
@@ -682,6 +790,7 @@ func (s *PGRAG) searchVector(ctx context.Context, datasetID string, queryVec pgv
 			}
 		}
 
+		userGroups := toPgUserGroupArray(groupIDs)
 		var sqlText string
 		var args []any
 		if filterByLang {
@@ -692,13 +801,12 @@ WHERE dataset_id = ?
   AND lang = ?
   AND (
     cardinality(group_ids) = 0
-    OR cardinality(?::int[]) = 0
     OR group_ids && ?::int[]
   )
 ORDER BY embedding <=> ?
 LIMIT ?
 `
-			args = []any{queryVec, datasetID, lang, pq.Array(groupIDs), pq.Array(groupIDs), queryVec, limit}
+			args = []any{queryVec, datasetID, lang, userGroups, queryVec, limit}
 		} else {
 			sqlText = `
 SELECT id, doc_id, content, 1 - (embedding <=> ?) AS similarity
@@ -706,13 +814,12 @@ FROM rag_chunks
 WHERE dataset_id = ?
   AND (
     cardinality(group_ids) = 0
-    OR cardinality(?::int[]) = 0
     OR group_ids && ?::int[]
   )
 ORDER BY embedding <=> ?
 LIMIT ?
 `
-			args = []any{queryVec, datasetID, pq.Array(groupIDs), pq.Array(groupIDs), queryVec, limit}
+			args = []any{queryVec, datasetID, userGroups, queryVec, limit}
 		}
 
 		rows, err := tx.Raw(sqlText, args...).Rows()
@@ -751,6 +858,7 @@ func (s *PGRAG) searchKeyword(ctx context.Context, datasetID, query string, grou
 			return err
 		}
 
+		userGroups := toPgUserGroupArray(groupIDs)
 		var trgmSQL string
 		var trgmArgs []any
 		if filterByLang {
@@ -761,14 +869,13 @@ WHERE dataset_id = ?
   AND lang = ?
   AND (
     cardinality(group_ids) = 0
-    OR cardinality(?::int[]) = 0
     OR group_ids && ?::int[]
   )
   AND (content ILIKE ? ESCAPE '\' OR ? <% content)
 ORDER BY similarity DESC
 LIMIT ?
 `
-			trgmArgs = []any{q, q, datasetID, lang, pq.Array(groupIDs), pq.Array(groupIDs), escapedLike, q, limit}
+			trgmArgs = []any{q, q, datasetID, lang, userGroups, escapedLike, q, limit}
 		} else {
 			trgmSQL = `
 SELECT id, doc_id, content, GREATEST(word_similarity(?, content), similarity(content, ?)) AS similarity
@@ -776,14 +883,13 @@ FROM rag_chunks
 WHERE dataset_id = ?
   AND (
     cardinality(group_ids) = 0
-    OR cardinality(?::int[]) = 0
     OR group_ids && ?::int[]
   )
   AND (content ILIKE ? ESCAPE '\' OR ? <% content)
 ORDER BY similarity DESC
 LIMIT ?
 `
-			trgmArgs = []any{q, q, datasetID, pq.Array(groupIDs), pq.Array(groupIDs), escapedLike, q, limit}
+			trgmArgs = []any{q, q, datasetID, userGroups, escapedLike, q, limit}
 		}
 
 		rows, err := tx.Raw(trgmSQL, trgmArgs...).Rows()
@@ -819,13 +925,12 @@ WHERE dataset_id = ?
   AND lang = ?
   AND (
     cardinality(group_ids) = 0
-    OR cardinality(?::int[]) = 0
     OR group_ids && ?::int[]
   )
   AND content ILIKE ? ESCAPE '\'
 LIMIT ?
 `
-			likeArgs = []any{datasetID, lang, pq.Array(groupIDs), pq.Array(groupIDs), escapedLike, limit}
+			likeArgs = []any{datasetID, lang, userGroups, escapedLike, limit}
 		} else {
 			likeSQL = `
 SELECT id, doc_id, content, 0.5::float8 AS similarity
@@ -833,13 +938,12 @@ FROM rag_chunks
 WHERE dataset_id = ?
   AND (
     cardinality(group_ids) = 0
-    OR cardinality(?::int[]) = 0
     OR group_ids && ?::int[]
   )
   AND content ILIKE ? ESCAPE '\'
 LIMIT ?
 `
-			likeArgs = []any{datasetID, pq.Array(groupIDs), pq.Array(groupIDs), escapedLike, limit}
+			likeArgs = []any{datasetID, userGroups, escapedLike, limit}
 		}
 
 		likeRows, likeErr := tx.Raw(likeSQL, likeArgs...).Rows()
@@ -929,30 +1033,45 @@ func fuseRRF(vectorCandidates, keywordCandidates []chunkCandidate, k float64, li
 	return out
 }
 
-func mergeLangCandidates(preferred, fallback []chunkCandidate, limit int) []chunkCandidate {
+// combinePreferredAndFallback 先保留过阈值的目标语种命中，再补充过阈值的默认语种命中，
+// 最后保留剩余低分候选供 reranker 兜底，避免弱译文占满名额导致强原文被截断（F16）。
+func combinePreferredAndFallback(preferred, fallback []chunkCandidate, threshold float64, limit int) []chunkCandidate {
 	seen := make(map[string]struct{}, len(preferred)+len(fallback))
 	out := make([]chunkCandidate, 0, len(preferred)+len(fallback))
-	for _, c := range preferred {
-		if _, ok := seen[c.ID]; ok {
-			continue
+
+	appendFiltered := func(items []chunkCandidate, wantAboveThreshold bool) bool {
+		for _, c := range items {
+			if _, ok := seen[c.ID]; ok {
+				continue
+			}
+			above := threshold <= 0 || c.Similarity >= threshold
+			if above != wantAboveThreshold {
+				continue
+			}
+			seen[c.ID] = struct{}{}
+			out = append(out, c)
+			if limit > 0 && len(out) >= limit {
+				return true
+			}
 		}
-		seen[c.ID] = struct{}{}
-		out = append(out, c)
-		if limit > 0 && len(out) >= limit {
-			return out
-		}
+		return false
 	}
-	for _, c := range fallback {
-		if _, ok := seen[c.ID]; ok {
-			continue
-		}
-		seen[c.ID] = struct{}{}
-		out = append(out, c)
-		if limit > 0 && len(out) >= limit {
-			return out
-		}
+
+	if appendFiltered(preferred, true) {
+		return out
 	}
+	if appendFiltered(fallback, true) {
+		return out
+	}
+	if appendFiltered(preferred, false) {
+		return out
+	}
+	_ = appendFiltered(fallback, false)
 	return out
+}
+
+func mergeLangCandidates(preferred, fallback []chunkCandidate, limit int) []chunkCandidate {
+	return combinePreferredAndFallback(preferred, fallback, 0, limit)
 }
 
 func detectQueryLanguage(query string) string {
@@ -981,7 +1100,7 @@ func escapeILIKEPattern(s string) string {
 }
 
 func (s *PGRAG) rerankChunks(ctx context.Context, query string, candidates []chunkCandidate) ([]chunkCandidate, error) {
-	model, err := s.models.GetModelByType(ctx, domain.ModelTypeRerank)
+	model, err := s.resolveModel(ctx, domain.ModelTypeRerank)
 	if err != nil {
 		return candidates, err
 	}

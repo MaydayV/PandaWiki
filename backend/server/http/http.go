@@ -15,6 +15,7 @@ import (
 	"github.com/labstack/echo/v4/middleware"
 	echoSwagger "github.com/swaggo/echo-swagger"
 	middlewareOtel "go.opentelemetry.io/contrib/instrumentation/github.com/labstack/echo/otelecho"
+	"golang.org/x/sync/errgroup"
 
 	_ "github.com/chaitin/panda-wiki/docs"
 
@@ -158,6 +159,7 @@ func NewEcho(
 		})
 	})
 	e.GET("/ready", newReadyHandler(
+		logger,
 		func(ctx context.Context) error {
 			if db == nil || db.DB == nil {
 				return echo.NewHTTPError(http.StatusServiceUnavailable, "postgres not initialized")
@@ -177,7 +179,10 @@ func NewEcho(
 	return e
 }
 
+// newReadyHandler 并行探测 PG 与 Redis（共享 3s 超时），原始驱动错误仅记录内部日志，
+// 对外仅返回稳定状态码/键名（"ok" / "down"），防止内网地址或连接细节外泄（F20）。
 func newReadyHandler(
+	logger *log.Logger,
 	pgPing func(context.Context) error,
 	redisPing func(context.Context) error,
 ) echo.HandlerFunc {
@@ -185,18 +190,36 @@ func newReadyHandler(
 		probeCtx, cancel := context.WithTimeout(c.Request().Context(), 3*time.Second)
 		defer cancel()
 
+		var pgErr, redisErr error
+		var g errgroup.Group
+		g.Go(func() error {
+			pgErr = pgPing(probeCtx)
+			return nil
+		})
+		g.Go(func() error {
+			redisErr = redisPing(probeCtx)
+			return nil
+		})
+		_ = g.Wait()
+
 		checks := map[string]string{
 			"postgres": "ok",
 			"redis":    "ok",
 		}
 		ready := true
-		if err := pgPing(probeCtx); err != nil {
-			checks["postgres"] = err.Error()
+		if pgErr != nil {
+			checks["postgres"] = "down"
 			ready = false
+			if logger != nil {
+				logger.Warn("readiness probe postgres failed", log.Error(pgErr))
+			}
 		}
-		if err := redisPing(probeCtx); err != nil {
-			checks["redis"] = err.Error()
+		if redisErr != nil {
+			checks["redis"] = "down"
 			ready = false
+			if logger != nil {
+				logger.Warn("readiness probe redis failed", log.Error(redisErr))
+			}
 		}
 
 		if !ready {

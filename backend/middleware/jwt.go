@@ -21,14 +21,33 @@ import (
 	"github.com/chaitin/panda-wiki/repo/pg"
 )
 
-// maxNonMultipartBodyProbeBytes 限制非 multipart 请求在鉴权阶段读入内存的最大 JSON 体积（32 MiB）：
-// 足够容纳单篇超大 Markdown/HTML 正文保存，同时避免全局 1000M BodyLimit 被恶意大 JSON 瞬间打爆内存。
-const maxNonMultipartBodyProbeBytes = 32 << 20
+const (
+	// maxNonMultipartBodyProbeBytes 限制非 multipart 请求在鉴权阶段读入内存的最大 JSON 体积（32 MiB）：
+	// 足够容纳单篇超大 Markdown/HTML 正文保存，同时避免全局 1000M BodyLimit 被恶意大 JSON 瞬间打爆内存。
+	maxNonMultipartBodyProbeBytes = 32 << 20
+	authorizedKBIDContextKey      = "authorized_kb_id"
+)
 
 var (
 	ErrRequestBodyTooLarge = errors.New("request body exceeds maximum allowed size")
 	ErrConflictingKBID     = errors.New("conflicting kb_id between query and body")
+	ErrInvalidRequestBody  = errors.New("invalid json request body")
 )
+
+// AuthorizedKBID 返回 ValidateKBUserPerm 中间件已鉴权通过的 kb_id。
+func AuthorizedKBID(c echo.Context) string {
+	if c == nil {
+		return ""
+	}
+	if v, ok := c.Get(authorizedKBIDContextKey).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func isKnowledgeBaseDetailPath(path string) bool {
+	return strings.TrimRight(path, "/") == "/api/v1/knowledge_base/detail"
+}
 
 type JWTMiddleware struct {
 	config         *config.Config
@@ -225,6 +244,7 @@ func (m *JWTMiddleware) ValidateKBUserPerm(perm consts.UserKBPermission) echo.Mi
 				}
 			}
 
+			c.Set(authorizedKBIDContextKey, kbId)
 			return next(c)
 		}
 	}
@@ -268,29 +288,29 @@ func (m *JWTMiddleware) MustGetUserID(c echo.Context) (string, bool) {
 }
 
 func GetKbID(c echo.Context) (string, error) {
+	isKBDetail := isKnowledgeBaseDetailPath(c.Request().URL.Path)
+
 	switch c.Request().Method {
 	case http.MethodGet, http.MethodDelete:
-		var kbId string
-		if strings.Contains(c.Request().URL.Path, "knowledge_base") {
-			kbId = c.QueryParam("id")
-			if kbId != "" {
-				return kbId, nil
+		queryID := strings.TrimSpace(c.QueryParam("id"))
+		queryKBID := strings.TrimSpace(c.QueryParam("kb_id"))
+		if isKBDetail {
+			if queryID != "" && queryKBID != "" && queryID != queryKBID {
+				return "", ErrConflictingKBID
 			}
+			if queryID != "" {
+				return queryID, nil
+			}
+			return queryKBID, nil
 		}
-
-		kbId = c.QueryParam("kb_id")
-		if kbId != "" {
-			return kbId, nil
-		}
-
-		return "", nil
+		return queryKBID, nil
 
 	case http.MethodPost, http.MethodPatch, http.MethodPut:
 
 		// multipart 表单（如文件上传）不是 JSON，走 FormValue 提取 kb_id，
 		// 否则 ValidateKBUserPerm 拿不到 kbId
 		if strings.HasPrefix(c.Request().Header.Get(echo.HeaderContentType), echo.MIMEMultipartForm) {
-			return c.FormValue("kb_id"), nil
+			return strings.TrimSpace(c.FormValue("kb_id")), nil
 		}
 
 		bodyBytes, err := io.ReadAll(io.LimitReader(c.Request().Body, maxNonMultipartBodyProbeBytes+1))
@@ -304,21 +324,39 @@ func GetKbID(c echo.Context) (string, error) {
 		c.Request().Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 
 		// 轻量 struct 解析替代 map[string]interface{}：写请求 body 可能很大
-		// （如 node 正文保存），避免每个请求的 map 分配与 interface 装箱开销
+		// （如 node 正文保存），避免每个请求的 map 分配与 interface 装箱开销。
+		// 非空 body 若 JSON 解码失败必须直接拒绝，严禁退回 query 参数放行。
 		var probe struct {
 			ID   string `json:"id"`
 			KbID string `json:"kb_id"`
 		}
 		var bodyKBID string
-		if err := json.Unmarshal(bodyBytes, &probe); err == nil {
-			if strings.Contains(c.Request().URL.Path, "knowledge_base") && probe.ID != "" {
-				bodyKBID = strings.TrimSpace(probe.ID)
-			} else if probe.KbID != "" {
-				bodyKBID = strings.TrimSpace(probe.KbID)
+		if len(bytes.TrimSpace(bodyBytes)) > 0 {
+			if err := json.Unmarshal(bodyBytes, &probe); err != nil {
+				return "", ErrInvalidRequestBody
+			}
+			probeID := strings.TrimSpace(probe.ID)
+			probeKBID := strings.TrimSpace(probe.KbID)
+			if isKBDetail {
+				if probeID != "" && probeKBID != "" && probeID != probeKBID {
+					return "", ErrConflictingKBID
+				}
+				if probeID != "" {
+					bodyKBID = probeID
+				} else {
+					bodyKBID = probeKBID
+				}
+			} else {
+				// 除 /api/v1/knowledge_base/detail 外，其余子路由一律只认 kb_id，
+				// 避免携带 {"id":"attacker_kb","kb_id":"victim_kb"} 绕过鉴权。
+				bodyKBID = probeKBID
 			}
 		}
 
 		queryKBID := strings.TrimSpace(c.QueryParam("kb_id"))
+		if isKBDetail && queryKBID == "" {
+			queryKBID = strings.TrimSpace(c.QueryParam("id"))
+		}
 		if bodyKBID != "" && queryKBID != "" && bodyKBID != queryKBID {
 			return "", ErrConflictingKBID
 		}

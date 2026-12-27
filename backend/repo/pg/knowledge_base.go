@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	v1 "github.com/chaitin/panda-wiki/api/kb/v1"
 	"github.com/chaitin/panda-wiki/config"
@@ -525,6 +526,44 @@ func (r *KnowledgeBaseRepository) UpdateDatasetID(ctx context.Context, kbID, dat
 		Update("dataset_id", datasetID).Error
 }
 
+// SwitchDatasetIDIfMatch 在单事务中锁定 KB 行并校验当前 dataset_id 仍等于 expectedOldDatasetID 后，
+// 原子切换读指针到 newDatasetID 并删除旧 dataset 向量分片，实现零搜索真空重建切换（F6）。
+func (r *KnowledgeBaseRepository) SwitchDatasetIDIfMatch(
+	ctx context.Context,
+	kbID, expectedOldDatasetID, newDatasetID string,
+	deleteOldTx func(tx *gorm.DB, oldDatasetID string) error,
+) (bool, error) {
+	if newDatasetID == "" || newDatasetID == expectedOldDatasetID {
+		return false, nil
+	}
+	switched := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var kb domain.KnowledgeBase
+		if err := tx.Model(&domain.KnowledgeBase{}).
+			Where("id = ?", kbID).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&kb).Error; err != nil {
+			return err
+		}
+		if expectedOldDatasetID != "" && kb.DatasetID != expectedOldDatasetID {
+			return nil
+		}
+		if err := tx.Model(&domain.KnowledgeBase{}).
+			Where("id = ?", kbID).
+			Update("dataset_id", newDatasetID).Error; err != nil {
+			return err
+		}
+		if deleteOldTx != nil && kb.DatasetID != "" && kb.DatasetID != newDatasetID {
+			if err := deleteOldTx(tx, kb.DatasetID); err != nil {
+				return err
+			}
+		}
+		switched = true
+		return nil
+	})
+	return switched, err
+}
+
 func (r *KnowledgeBaseRepository) UpdateKnowledgeBase(ctx context.Context, req *domain.UpdateKnowledgeBaseReq) (bool, error) {
 	var isChanged bool
 	kb, err := r.GetKnowledgeBaseByID(ctx, req.ID)
@@ -666,90 +705,121 @@ func (r *KnowledgeBaseRepository) DeleteKnowledgeBase(ctx context.Context, kbID 
 }
 
 func (r *KnowledgeBaseRepository) CreateKBRelease(ctx context.Context, release *domain.KBRelease) error {
-	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// create new release
-		if err := tx.Create(release).Error; err != nil {
-			return err
-		}
-		// create release node for all released nodes
-		var nodeReleases []*domain.NodeRelease
-		if err := tx.Where("kb_id = ?", release.KBID).
-			Select("DISTINCT ON (node_id) id, node_id").
-			Order("node_id, updated_at DESC").
-			Find(&nodeReleases).Error; err != nil {
-			return err
-		}
-		if len(nodeReleases) == 0 {
-			return nil
-		}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return r.createKBReleaseTx(tx, release)
+	})
+}
 
-		// build node_id -> nav_id map from current nodes
-		type nodeNavID struct {
-			ID    string `gorm:"column:id"`
-			NavID string `gorm:"column:nav_id"`
+// PublishKBReleaseAtomic 在同一个 PG 事务内按 KB 锁行串行化发布：
+// 1) 锁 knowledge_bases 行防同 KB 并发发布交错；
+// 2) 若 nodeIDs 非空，完成节点状态更新、node_releases/audit 写入与 PG rag_jobs 入队；
+// 3) 写入 kb_releases、kb_release_node_releases 与 nav_releases 快照（F4）。
+func (r *KnowledgeBaseRepository) PublishKBReleaseAtomic(ctx context.Context, release *domain.KBRelease, nodeIDs []string) ([]string, error) {
+	var releaseIDs []string
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var kb domain.KnowledgeBase
+		if err := tx.Model(&domain.KnowledgeBase{}).
+			Select("id").
+			Where("id = ?", release.KBID).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			First(&kb).Error; err != nil {
+			return fmt.Errorf("lock kb for publish failed: %w", err)
 		}
-		var nodeNavIDs []nodeNavID
-		nodeIDs := make([]string, len(nodeReleases))
-		for i, nr := range nodeReleases {
-			nodeIDs[i] = nr.NodeID
-		}
-		if err := tx.Model(&domain.Node{}).
-			Where("id IN ?", nodeIDs).
-			Select("id, nav_id").
-			Find(&nodeNavIDs).Error; err != nil {
-			return err
-		}
-		navIDMap := make(map[string]string, len(nodeNavIDs))
-		for _, n := range nodeNavIDs {
-			navIDMap[n.ID] = n.NavID
-		}
-
-		kbReleaseNodeReleases := make([]*domain.KBReleaseNodeRelease, len(nodeReleases))
-		for i, nodeRelease := range nodeReleases {
-			kbReleaseNodeReleases[i] = &domain.KBReleaseNodeRelease{
-				ID:            uuid.New().String(),
-				KBID:          release.KBID,
-				ReleaseID:     release.ID,
-				NodeID:        nodeRelease.NodeID,
-				NodeReleaseID: nodeRelease.ID,
-				NavID:         navIDMap[nodeRelease.NodeID],
-				CreatedAt:     time.Now(),
+		if len(nodeIDs) > 0 {
+			ids, err := createNodeReleasesTx(tx, release.KBID, release.PublisherId, nodeIDs, true)
+			if err != nil {
+				return fmt.Errorf("create published nodes failed: %w", err)
 			}
+			releaseIDs = ids
 		}
-		if err := tx.CreateInBatches(&kbReleaseNodeReleases, 2000).Error; err != nil {
-			return err
-		}
+		return r.createKBReleaseTx(tx, release)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return releaseIDs, nil
+}
 
-		// snapshot current navs into nav_releases
-		var navs []*domain.Nav
-		if err := tx.Where("kb_id = ?", release.KBID).
-			Order("position ASC").
-			Find(&navs).Error; err != nil {
-			return err
-		}
-		if len(navs) > 0 {
-			navReleases := make([]*domain.NavRelease, len(navs))
-			now := time.Now()
-			for i, nav := range navs {
-				navReleases[i] = &domain.NavRelease{
-					ID:        uuid.New().String(),
-					NavID:     nav.ID,
-					ReleaseID: release.ID,
-					KbID:      release.KBID,
-					Name:      nav.Name,
-					Position:  nav.Position,
-					CreatedAt: now,
-				}
-			}
-			if err := tx.CreateInBatches(&navReleases, 2000).Error; err != nil {
-				return err
-			}
-		}
-
-		return nil
-	}); err != nil {
+func (r *KnowledgeBaseRepository) createKBReleaseTx(tx *gorm.DB, release *domain.KBRelease) error {
+	// create new release
+	if err := tx.Create(release).Error; err != nil {
 		return err
 	}
+	// create release node for all released nodes
+	var nodeReleases []*domain.NodeRelease
+	if err := tx.Where("kb_id = ?", release.KBID).
+		Select("DISTINCT ON (node_id) id, node_id").
+		Order("node_id, updated_at DESC, id DESC").
+		Find(&nodeReleases).Error; err != nil {
+		return err
+	}
+	if len(nodeReleases) == 0 {
+		return nil
+	}
+
+	// build node_id -> nav_id map from current nodes
+	type nodeNavID struct {
+		ID    string `gorm:"column:id"`
+		NavID string `gorm:"column:nav_id"`
+	}
+	var nodeNavIDs []nodeNavID
+	nodeIDs := make([]string, len(nodeReleases))
+	for i, nr := range nodeReleases {
+		nodeIDs[i] = nr.NodeID
+	}
+	if err := tx.Model(&domain.Node{}).
+		Where("id IN ?", nodeIDs).
+		Select("id, nav_id").
+		Find(&nodeNavIDs).Error; err != nil {
+		return err
+	}
+	navIDMap := make(map[string]string, len(nodeNavIDs))
+	for _, n := range nodeNavIDs {
+		navIDMap[n.ID] = n.NavID
+	}
+
+	kbReleaseNodeReleases := make([]*domain.KBReleaseNodeRelease, len(nodeReleases))
+	for i, nodeRelease := range nodeReleases {
+		kbReleaseNodeReleases[i] = &domain.KBReleaseNodeRelease{
+			ID:            uuid.New().String(),
+			KBID:          release.KBID,
+			ReleaseID:     release.ID,
+			NodeID:        nodeRelease.NodeID,
+			NodeReleaseID: nodeRelease.ID,
+			NavID:         navIDMap[nodeRelease.NodeID],
+			CreatedAt:     time.Now(),
+		}
+	}
+	if err := tx.CreateInBatches(&kbReleaseNodeReleases, 2000).Error; err != nil {
+		return err
+	}
+
+	// snapshot current navs into nav_releases
+	var navs []*domain.Nav
+	if err := tx.Where("kb_id = ?", release.KBID).
+		Order("position ASC").
+		Find(&navs).Error; err != nil {
+		return err
+	}
+	if len(navs) > 0 {
+		navReleases := make([]*domain.NavRelease, len(navs))
+		now := time.Now()
+		for i, nav := range navs {
+			navReleases[i] = &domain.NavRelease{
+				ID:        uuid.New().String(),
+				NavID:     nav.ID,
+				ReleaseID: release.ID,
+				KbID:      release.KBID,
+				Name:      nav.Name,
+				Position:  nav.Position,
+				CreatedAt: now,
+			}
+		}
+		if err := tx.CreateInBatches(&navReleases, 2000).Error; err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 

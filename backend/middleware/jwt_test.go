@@ -53,4 +53,36 @@ func TestGetKbIDPutQueryAndBodyConsistency(t *testing.T) {
 		_, err := GetKbID(c)
 		assert.ErrorIs(t, err, ErrRequestBodyTooLarge)
 	})
+
+	t.Run("malformed JSON body rejected instead of falling back to query (F2)", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/knowledge_base/release?kb_id=kb-allowed", strings.NewReader(`{"kb_id": invalid}`))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		c := e.NewContext(req, httptest.NewRecorder())
+
+		_, err := GetKbID(c)
+		assert.ErrorIs(t, err, ErrInvalidRequestBody)
+	})
+
+	t.Run("knowledge_base subroute ignores body id and authorizes kb_id (F2)", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/knowledge_base/release", strings.NewReader(`{"id":"kb-attacker","kb_id":"kb-victim"}`))
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		c := e.NewContext(req, httptest.NewRecorder())
+
+		kbID, err := GetKbID(c)
+		require.NoError(t, err)
+		assert.Equal(t, "kb-victim", kbID)
+	})
+
+	t.Run("knowledge_base detail route authorizes id and rejects conflicting kb_id (F2)", func(t *testing.T) {
+		reqOK := httptest.NewRequest(http.MethodPut, "/api/v1/knowledge_base/detail", strings.NewReader(`{"id":"kb-1","name":"Wiki"}`))
+		reqOK.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		kbID, err := GetKbID(e.NewContext(reqOK, httptest.NewRecorder()))
+		require.NoError(t, err)
+		assert.Equal(t, "kb-1", kbID)
+
+		reqBad := httptest.NewRequest(http.MethodPut, "/api/v1/knowledge_base/detail", strings.NewReader(`{"id":"kb-1","kb_id":"kb-2"}`))
+		reqBad.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		_, err = GetKbID(e.NewContext(reqBad, httptest.NewRecorder()))
+		assert.ErrorIs(t, err, ErrConflictingKBID)
+	})
 }

@@ -92,6 +92,9 @@ func (h *GitHubSyncHandler) SaveConfig(c echo.Context) error {
 	if kbID == "" {
 		return h.NewResponseWithError(c, "kb_id is required", nil)
 	}
+	if authKBID := middleware.AuthorizedKBID(c); authKBID != "" && authKBID != kbID {
+		return h.NewResponseWithError(c, "kb_id does not match authorized knowledge base", nil)
+	}
 	req.KBID = kbID
 	if err := h.usecase.SaveConfig(c.Request().Context(), kbID, &req); err != nil {
 		return h.NewResponseWithError(c, "save github sync config failed", err)
