@@ -8,7 +8,7 @@ set -euo pipefail
 REPO="${PANDAWIKI_REPO:-MaydayV/PandaWiki}"
 VERSION="${PANDAWIKI_VERSION:-latest}"
 INSTALL_DIR="${INSTALL_DIR:-$PWD/pandawiki}"
-IMAGE_REPO="${PANDAWIKI_IMAGE_REPO:-docker.io/caodanv}"
+IMAGE_REPO="${PANDAWIKI_IMAGE_REPO:-ghcr.io/maydayv}"
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then

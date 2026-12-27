@@ -49,7 +49,7 @@ ADMIN_PASSWORD=$(rand_hex)
 ENCRYPTION_KEY=$(rand_hex)
 # 生产经 Caddy 注入 X-KB-ID 时可留空；仅直连 App 调试时需要
 DEV_KB_ID=
-PANDAWIKI_IMAGE_REPO=docker.io/caodanv
+PANDAWIKI_IMAGE_REPO=ghcr.io/maydayv
 PANDAWIKI_IMAGE_TAG=latest
 # API 内嵌向量任务 worker 与定时任务
 RUN_WORKER=1

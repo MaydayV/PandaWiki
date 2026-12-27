@@ -239,20 +239,20 @@ docker compose -f docker-compose.build.yml up -d --build
 
 编辑 `docs/deploy/.env`：
 
-- `PANDAWIKI_IMAGE_REPO=docker.io/caodanv`
+- `PANDAWIKI_IMAGE_REPO=ghcr.io/maydayv`
 - `PANDAWIKI_IMAGE_TAG=<发布标签>`
 
 例如：
 
 ```env
-PANDAWIKI_IMAGE_REPO=docker.io/caodanv
+PANDAWIKI_IMAGE_REPO=ghcr.io/maydayv
 PANDAWIKI_IMAGE_TAG=FV2.6.23.2111
 ```
 
 如镜像仓库为私有，先登录：
 
 ```bash
-docker login
+docker login ghcr.io
 ```
 
 ### 5.2 启动
@@ -304,14 +304,11 @@ docker compose -f docker-compose.image.yml pull
 docker compose -f docker-compose.image.yml up -d
 ```
 
-### 5.5 CI 自动发布到 Docker Hub（推荐）
+### 5.5 CI 自动发布到 GHCR（推荐）
 
-当前仓库 CI 自动推送 **`api`** 与 **`app`** 镜像到 Docker Hub（admin 静态资源已内嵌 API 镜像）。
+当前仓库 CI 使用内置 `GITHUB_TOKEN` 自动推送 **`api`** 与 **`app`** 镜像到 GitHub Container Registry（GHCR，admin 静态资源已内嵌 API 镜像），无需手动维护会过期的外部 Registry Token。
 
-先在 GitHub 仓库设置 Secrets（并确保 Token 未过期）：
-
-- `DOCKERHUB_USERNAME`：Docker Hub 用户名（例如 `caodanv`）
-- `DOCKERHUB_TOKEN`：Docker Hub Access Token（不要用明文密码）
+> 首次推送后如需服务器匿名拉取，请在 GitHub Packages 中将 `pandawiki-api` 与 `pandawiki-app` 设为 Public。
 
 发布步骤：
 
@@ -325,8 +322,8 @@ git push origin <发布标签>
 推送 `FV*` 标签完成后会自动发布：
 
 - GitHub Release 部署包：`install.sh`、`pandawiki-deploy.tar.gz`、`pandawiki-deploy-<发布标签>.tar.gz`、`SHA256SUMS`
-- `docker.io/caodanv/pandawiki-api:<发布标签>` 与 `:latest`
-- `docker.io/caodanv/pandawiki-app:<发布标签>` 与 `:latest`
+- `ghcr.io/maydayv/pandawiki-api:<发布标签>` 与 `:latest`
+- `ghcr.io/maydayv/pandawiki-app:<发布标签>` 与 `:latest`
 
 ## 6. 方式三：外层 Nginx + 内层 Caddy（推荐公网生产）
 
