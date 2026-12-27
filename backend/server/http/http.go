@@ -21,6 +21,8 @@ import (
 	"github.com/chaitin/panda-wiki/config"
 	"github.com/chaitin/panda-wiki/log"
 	PWMiddleware "github.com/chaitin/panda-wiki/middleware"
+	storecache "github.com/chaitin/panda-wiki/store/cache"
+	storepg "github.com/chaitin/panda-wiki/store/pg"
 )
 
 type HTTPServer struct {
@@ -43,6 +45,8 @@ func NewEcho(
 	config *config.Config,
 	pwMiddleware *PWMiddleware.ReadOnlyMiddleware,
 	sessionMiddleware *PWMiddleware.SessionMiddleware,
+	db *storepg.DB,
+	cacheStore *storecache.Cache,
 ) *echo.Echo {
 
 	// Initialize Sentry if enabled
@@ -153,10 +157,59 @@ func NewEcho(
 			"status": "ok",
 		})
 	})
+	e.GET("/ready", newReadyHandler(
+		func(ctx context.Context) error {
+			if db == nil || db.DB == nil {
+				return echo.NewHTTPError(http.StatusServiceUnavailable, "postgres not initialized")
+			}
+			return db.WithContext(ctx).Exec("SELECT 1").Error
+		},
+		func(ctx context.Context) error {
+			if cacheStore == nil || cacheStore.Client == nil {
+				return echo.NewHTTPError(http.StatusServiceUnavailable, "redis not initialized")
+			}
+			return cacheStore.Ping(ctx).Err()
+		},
+	))
 
 	RegisterStaticFileRoutes(e, config)
 
 	return e
+}
+
+func newReadyHandler(
+	pgPing func(context.Context) error,
+	redisPing func(context.Context) error,
+) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		probeCtx, cancel := context.WithTimeout(c.Request().Context(), 3*time.Second)
+		defer cancel()
+
+		checks := map[string]string{
+			"postgres": "ok",
+			"redis":    "ok",
+		}
+		ready := true
+		if err := pgPing(probeCtx); err != nil {
+			checks["postgres"] = err.Error()
+			ready = false
+		}
+		if err := redisPing(probeCtx); err != nil {
+			checks["redis"] = err.Error()
+			ready = false
+		}
+
+		if !ready {
+			return c.JSON(http.StatusServiceUnavailable, map[string]any{
+				"status": "not_ready",
+				"checks": checks,
+			})
+		}
+		return c.JSON(http.StatusOK, map[string]any{
+			"status": "ready",
+			"checks": checks,
+		})
+	}
 }
 
 type MyBinder struct {

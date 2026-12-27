@@ -37,6 +37,7 @@ type LLMUsecase struct {
 	config           *config.Config
 	logger           *log.Logger
 	modelkit         *modelkit.ModelKit
+	summaryPromptFn  func(ctx context.Context, kbID string) (string, error)
 }
 
 const (
@@ -722,12 +723,37 @@ func (u *LLMUsecase) StreamSummaryNode(
 	}
 
 	joined := strings.Join(summaries, "\n\n")
-	if err := u.streamSummary(ctx, kbID, chatModel, name, joined, onChunk); err != nil {
-		u.logger.Error("Failed to generate final summary, using aggregated summaries", log.Error(err))
-		if len(joined) > 500 {
-			joined = joined[:500] + "..."
+	return u.streamAggregatedSummary(ctx, kbID, chatModel, name, joined, onChunk)
+}
+
+func (u *LLMUsecase) streamAggregatedSummary(
+	ctx context.Context,
+	kbID string,
+	chatModel model.BaseChatModel,
+	name, joined string,
+	onChunk func(ctx context.Context, dataType, chunk string) error,
+) error {
+	emitted := false
+	wrappedOnChunk := func(ctx context.Context, dataType, chunk string) error {
+		if dataType == "data" && chunk != "" {
+			emitted = true
 		}
-		if chunkErr := onChunk(ctx, "data", joined); chunkErr != nil {
+		return onChunk(ctx, dataType, chunk)
+	}
+	if err := u.streamSummary(ctx, kbID, chatModel, name, joined, wrappedOnChunk); err != nil {
+		// 若已向前端输出过正文片段，再拼接降级文案会污染已流式输出内容，应直接报错中止。
+		if emitted {
+			return fmt.Errorf("stream final summary interrupted after partial output: %w", err)
+		}
+		if u.logger != nil {
+			u.logger.Error("Failed to generate final summary, using aggregated summaries", log.Error(err))
+		}
+		fallback := joined
+		runes := []rune(fallback)
+		if len(runes) > 500 {
+			fallback = string(runes[:500]) + "..."
+		}
+		if chunkErr := onChunk(ctx, "data", fallback); chunkErr != nil {
 			return fmt.Errorf("on chunk data: %w", chunkErr)
 		}
 	}
@@ -741,7 +767,13 @@ func (u *LLMUsecase) streamSummary(
 	name, content string,
 	onChunk func(ctx context.Context, dataType, chunk string) error,
 ) error {
-	summaryPrompt, err := u.promptRepo.GetSummaryPrompt(ctx, kbID)
+	var summaryPrompt string
+	var err error
+	if u.summaryPromptFn != nil {
+		summaryPrompt, err = u.summaryPromptFn(ctx, kbID)
+	} else {
+		summaryPrompt, err = u.promptRepo.GetSummaryPrompt(ctx, kbID)
+	}
 	if err != nil {
 		return err
 	}

@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -455,8 +456,14 @@ func (u *NodeUsecase) SummaryNode(ctx context.Context, req *domain.NodeSummaryRe
 		if node.KBID != req.KBID {
 			return domain.ErrPermissionDenied
 		}
-		if _, err := u.llmUsecase.SummaryNode(ctx, req.KBID, model, node.Name, node.Content); err != nil {
+		summary, err := u.llmUsecase.SummaryNode(ctx, req.KBID, model, node.Name, node.Content)
+		if err != nil {
 			return fmt.Errorf("summary node failed: %w", err)
+		}
+		sum := sha256.Sum256([]byte(node.ID + ":" + node.Content))
+		dedupeKey := fmt.Sprintf("summary:%x", sum)
+		if err := u.nodeRepo.UpdateNodeSummary(ctx, req.KBID, node.ID, summary, dedupeKey, ""); err != nil {
+			return fmt.Errorf("save node summary failed: %w", err)
 		}
 		return nil
 	}

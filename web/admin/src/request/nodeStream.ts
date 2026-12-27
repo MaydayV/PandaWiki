@@ -7,23 +7,82 @@ export type StreamSummaryEvent = {
   error?: string;
 };
 
+type SummaryStreamState = {
+  receivedDone: boolean;
+  receivedError: boolean;
+  abortedByClient: boolean;
+};
+
+const streamStates = new WeakMap<
+  SSEClient<StreamSummaryEvent>,
+  SummaryStreamState
+>();
+
 export const createNodeSummaryStream = (options?: {
   onOpen?: () => void;
   onError?: (error: Error) => void;
   onComplete?: () => void;
-}) =>
-  new SSEClient<StreamSummaryEvent>({
+}) => {
+  const state: SummaryStreamState = {
+    receivedDone: false,
+    receivedError: false,
+    abortedByClient: false,
+  };
+
+  const client = new SSEClient<StreamSummaryEvent>({
     url: '/api/v1/node/summary/stream',
     responseMode: 'sse-json',
     onOpen: options?.onOpen,
-    onError: options?.onError,
-    onComplete: options?.onComplete,
+    onError: error => {
+      state.receivedError = true;
+      options?.onError?.(error);
+    },
+    onComplete: () => {
+      // 仅收到协议 done 事件才判成功；未收到 done 就 EOF 视为连接异常中断。
+      if (
+        !state.abortedByClient &&
+        !state.receivedError &&
+        !state.receivedDone
+      ) {
+        options?.onError?.(
+          new Error('摘要生成连接意外中断（未收到完成信号），请重试'),
+        );
+        return;
+      }
+      options?.onComplete?.();
+    },
   });
+
+  const origUnsubscribe = client.unsubscribe.bind(client);
+  client.unsubscribe = () => {
+    state.abortedByClient = true;
+    origUnsubscribe();
+  };
+
+  streamStates.set(client, state);
+  return client;
+};
 
 export const subscribeNodeSummaryStream = (
   client: SSEClient<StreamSummaryEvent>,
   body: DomainNodeSummaryReq,
   onMessage: (event: StreamSummaryEvent) => void,
 ) => {
-  client.subscribe(JSON.stringify(body), onMessage);
+  const state = streamStates.get(client);
+  if (state) {
+    state.receivedDone = false;
+    state.receivedError = false;
+    state.abortedByClient = false;
+  }
+
+  client.subscribe(JSON.stringify(body), event => {
+    if (state) {
+      if (event.type === 'done') {
+        state.receivedDone = true;
+      } else if (event.type === 'error') {
+        state.receivedError = true;
+      }
+    }
+    onMessage(event);
+  });
 };

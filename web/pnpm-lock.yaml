@@ -227,9 +227,6 @@ importers:
       react-color-palette:
         specifier: ^7.3.1
         version: 7.3.1(react@19.2.7)
-      react-colorful:
-        specifier: ^5.6.1
-        version: 5.6.1(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
       react-diff-viewer:
         specifier: ^3.1.1
         version: 3.1.1(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
@@ -335,13 +332,13 @@ importers:
         version: 11.14.0
       '@mui/material-nextjs':
         specifier: ^7.3.5
-        version: 7.3.5(@emotion/cache@11.14.0)(@emotion/react@11.14.0(@types/react@19.2.7)(react@19.2.7))(@types/react@19.2.7)(next@16.4.6(@babel/core@7.29.6)(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0))(react@19.2.7)
+        version: 7.3.5(@emotion/cache@11.14.0)(@emotion/react@11.14.0(@types/react@19.2.7)(react@19.2.7))(@types/react@19.2.7)(next@16.4.6(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0))(react@19.2.7)
       '@opentelemetry/core':
         specifier: 2.12.0
         version: 2.12.0(@opentelemetry/api@1.9.1)
       '@sentry/nextjs':
         specifier: 10.75.2
-        version: 10.75.2(@opentelemetry/core@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.0(@opentelemetry/api@1.9.1))(next@16.4.6(@babel/core@7.29.6)(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0))(react@19.2.7)(webpack@5.104.1(postcss@8.5.23))
+        version: 10.75.2(@opentelemetry/core@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.0(@opentelemetry/api@1.9.1))(next@16.4.6(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0))(react@19.2.7)(webpack@5.104.1(postcss@8.5.23))
       '@types/markdown-it':
         specifier: ^14.1.2
         version: 14.1.2
@@ -383,7 +380,7 @@ importers:
         version: 12.3.0
       next:
         specifier: 16.4.6
-        version: 16.4.6(@babel/core@7.29.6)(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0)
+        version: 16.4.6(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0)
       react-device-detect:
         specifier: ^2.2.3
         version: 2.2.3(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
@@ -2108,6 +2105,7 @@ packages:
   '@sentry/cli@2.58.6':
     resolution: {integrity: sha512-baBcNPLLfUi9WuL+Tpri9BFaAdvugZIKelC5X0tt0Zdy+K0K+PCVSrnNmwMWU/HyaF/SEv6b6UHnXIdqanBlcg==}
     engines: {node: '>= 10'}
+    deprecated: Use the sentry package instead.
     hasBin: true
 
   '@sentry/conventions@0.16.0':
@@ -5592,12 +5590,6 @@ packages:
     peerDependencies:
       react: 19.2.7
 
-  react-colorful@5.6.1:
-    resolution: {integrity: sha512-1exovf0uGTGyq5mXQT0zgQ80uvj2PCwvF8zY1RN9/vbJVSjSo3fsB/4L3ObbF7u70NduSiK4xu4Y6q1MHoUGEw==}
-    peerDependencies:
-      react: 19.2.7
-      react-dom: 19.2.7
-
   react-colorful@5.7.0:
     resolution: {integrity: sha512-fuesYIemttah97XmsIHmz4OORDHiSFzyc9HMAIrCHJou2jaRQmL8cFJ76K4zQhhj8jzwOBlOi4BaGTjjOZCfTg==}
     peerDependencies:
@@ -7636,11 +7628,11 @@ snapshots:
     optionalDependencies:
       '@types/react': 19.2.7
 
-  '@mui/material-nextjs@7.3.5(@emotion/cache@11.14.0)(@emotion/react@11.14.0(@types/react@19.2.7)(react@19.2.7))(@types/react@19.2.7)(next@16.4.6(@babel/core@7.29.6)(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0))(react@19.2.7)':
+  '@mui/material-nextjs@7.3.5(@emotion/cache@11.14.0)(@emotion/react@11.14.0(@types/react@19.2.7)(react@19.2.7))(@types/react@19.2.7)(next@16.4.6(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0))(react@19.2.7)':
     dependencies:
       '@babel/runtime': 7.28.4
       '@emotion/react': 11.14.0(@types/react@19.2.7)(react@19.2.7)
-      next: 16.4.6(@babel/core@7.29.6)(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0)
+      next: 16.4.6(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0)
       react: 19.2.7
     optionalDependencies:
       '@emotion/cache': 11.14.0
@@ -8365,7 +8357,7 @@ snapshots:
     dependencies:
       '@sentry/core': 10.75.2
 
-  '@sentry/nextjs@10.75.2(@opentelemetry/core@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.0(@opentelemetry/api@1.9.1))(next@16.4.6(@babel/core@7.29.6)(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0))(react@19.2.7)(webpack@5.104.1(postcss@8.5.23))':
+  '@sentry/nextjs@10.75.2(@opentelemetry/core@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.0(@opentelemetry/api@1.9.1))(next@16.4.6(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0))(react@19.2.7)(webpack@5.104.1(postcss@8.5.23))':
     dependencies:
       '@opentelemetry/api': 1.9.1
       '@rollup/plugin-commonjs': 28.0.1(rollup@4.62.2)
@@ -8379,7 +8371,7 @@ snapshots:
       '@sentry/server-utils': 10.75.2
       '@sentry/vercel-edge': 10.75.2
       '@sentry/webpack-plugin': 5.4.1(rollup@4.62.2)(webpack@5.104.1(postcss@8.5.23))
-      next: 16.4.6(@babel/core@7.29.6)(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0)
+      next: 16.4.6(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0)
       rollup: 4.62.2
       stacktrace-parser: 0.1.11
     transitivePeerDependencies:
@@ -12064,7 +12056,7 @@ snapshots:
 
   neo-async@2.6.2: {}
 
-  next@16.4.6(@babel/core@7.29.6)(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0):
+  next@16.4.6(@opentelemetry/api@1.9.1)(@types/node@24.10.0)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(sass@1.51.0):
     dependencies:
       '@next/env': 16.4.6
       '@swc/helpers': 0.5.23
@@ -12073,7 +12065,7 @@ snapshots:
       postcss: 8.5.23
       react: 19.2.7
       react-dom: 19.2.7(react@19.2.7)
-      styled-jsx: 5.1.6(@babel/core@7.29.6)(react@19.2.7)
+      styled-jsx: 5.1.6(react@19.2.7)
     optionalDependencies:
       '@next/swc-darwin-arm64': 16.4.6
       '@next/swc-darwin-x64': 16.4.6
@@ -12479,11 +12471,6 @@ snapshots:
   react-color-palette@7.3.1(react@19.2.7):
     dependencies:
       react: 19.2.7
-
-  react-colorful@5.6.1(react-dom@19.2.7(react@19.2.7))(react@19.2.7):
-    dependencies:
-      react: 19.2.7
-      react-dom: 19.2.7(react@19.2.7)
 
   react-colorful@5.7.0(react-dom@19.2.7(react@19.2.7))(react@19.2.7):
     dependencies:
@@ -13216,12 +13203,10 @@ snapshots:
     dependencies:
       inline-style-parser: 0.2.6
 
-  styled-jsx@5.1.6(@babel/core@7.29.6)(react@19.2.7):
+  styled-jsx@5.1.6(react@19.2.7):
     dependencies:
       client-only: 0.0.1
       react: 19.2.7
-    optionalDependencies:
-      '@babel/core': 7.29.6
 
   stylis@4.2.0: {}
 

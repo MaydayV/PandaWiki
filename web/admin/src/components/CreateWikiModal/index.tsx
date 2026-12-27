@@ -98,10 +98,16 @@ const CreateWikiModal = () => {
         });
     } else if (activeStep === 3) {
       setLoading(true);
-      onPublish().finally(() => {
-        setActiveStep(prev => prev + 1);
-        setLoading(false);
-      });
+      onPublish()
+        .then(() => {
+          setActiveStep(prev => prev + 1);
+        })
+        .catch(() => {
+          // 发布失败时不推进向导步骤，保留当前步供重试（F16）。
+        })
+        .finally(() => {
+          setLoading(false);
+        });
     } else if (activeStep === 4) {
       setActiveStep(prev => prev + 1);
     } else if (activeStep === 5) {
