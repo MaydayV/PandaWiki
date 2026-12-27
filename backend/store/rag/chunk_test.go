@@ -112,6 +112,41 @@ func TestSplitMarkdownChunksPreservesValidUTF8ForChineseAndEmoji(t *testing.T) {
 	}
 }
 
+func TestSplitByTokenLimitDoesNotDropChineseOrEmojiCharacters(t *testing.T) {
+	tiktoken.SetBpeLoader(&utils.Localloader{})
+
+	cases := []struct {
+		name      string
+		input     string
+		limit     int
+		minChunks int
+	}{
+		{name: "repro limit=5 does not drop trailing emoji", input: "中中中中🚀", limit: 5, minChunks: 1},
+		{name: "tight limit=3 splits across CJK and emoji", input: "中中中中🚀", limit: 3, minChunks: 2},
+		{name: "multi-chunk limit=5 preserves all CJK and emoji", input: "中中中中🚀中中中中🚀", limit: 5, minChunks: 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chunks, err := splitByTokenLimit(tc.input, tc.limit)
+			if err != nil {
+				t.Fatalf("splitByTokenLimit failed: %v", err)
+			}
+			if len(chunks) < tc.minChunks {
+				t.Fatalf("expected >= %d chunks, got %d (%q)", tc.minChunks, len(chunks), chunks)
+			}
+			for idx, ch := range chunks {
+				if !utf8.ValidString(ch) {
+					t.Fatalf("chunk %d is invalid UTF-8: %q", idx, ch)
+				}
+			}
+			if got := strings.Join(chunks, ""); got != tc.input {
+				t.Fatalf("expected lossless reconstruction %q, got %q (chunks=%q)", tc.input, got, chunks)
+			}
+		})
+	}
+}
+
 func TestSplitMarkdownChunksEmpty(t *testing.T) {
 	chunks, err := SplitMarkdownChunks("   ", 512)
 	if err != nil {

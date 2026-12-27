@@ -89,19 +89,17 @@ type claimedRagJob struct {
 	MaxAttempts int
 }
 
-func (r *RagJobRepository) Claim(ctx context.Context, workerID string) (*claimedRagJob, *domain.NodeReleaseVectorRequest, error) {
-	var row claimedRagJob
-	// 失败重试按 attempts 指数退避（10s/40s/90s/...，上限 5 分钟），避免上游
-	// embedding 故障时 5 次重试在数秒内烧完转 failed；新任务（attempts=0）立即领取
-	err := r.db.WithContext(ctx).Raw(`
+const (
+	ragJobDeferredBackoffSeconds = 2
+	ragJobClaimSQL               = `
 WITH picked AS (
     SELECT id
     FROM rag_jobs
     WHERE status = 'pending'
       AND (
-        attempts = 0
-        OR locked_at IS NULL
-        OR locked_at <= NOW() - (LEAST(attempts * attempts * 10, 300) || ' seconds')::interval
+        (attempts = 0 AND locked_at IS NULL)
+        OR (attempts = 0 AND locked_at <= NOW() - INTERVAL '2 seconds')
+        OR (attempts > 0 AND (locked_at IS NULL OR locked_at <= NOW() - (LEAST(attempts * attempts * 10, 300) || ' seconds')::interval))
       )
     ORDER BY created_at
     FOR UPDATE SKIP LOCKED
@@ -116,7 +114,36 @@ SET status = 'processing',
 FROM picked
 WHERE j.id = picked.id
 RETURNING j.id, j.payload, j.attempts, j.max_attempts
-`, workerID).Scan(&row).Error
+`
+)
+
+// ragJobEligibleToClaim 镜像 Claim SQL 的退避判定逻辑，便于单元测试验证不会在延迟任务上紧循环（R2-F18 + G4）。
+func ragJobEligibleToClaim(status string, attempts int, lockedAt *time.Time, now time.Time) bool {
+	if status != domain.RagJobStatusPending {
+		return false
+	}
+	if attempts == 0 {
+		if lockedAt == nil {
+			return true
+		}
+		return !now.Before(lockedAt.Add(ragJobDeferredBackoffSeconds * time.Second))
+	}
+	if lockedAt == nil {
+		return true
+	}
+	backoffSec := attempts * attempts * 10
+	if backoffSec > 300 {
+		backoffSec = 300
+	}
+	return !now.Before(lockedAt.Add(time.Duration(backoffSec) * time.Second))
+}
+
+func (r *RagJobRepository) Claim(ctx context.Context, workerID string) (*claimedRagJob, *domain.NodeReleaseVectorRequest, error) {
+	var row claimedRagJob
+	// 1) 新入队任务（attempts=0 且 locked_at IS NULL）立即领取；
+	// 2) RequeueDeferred 延迟任务（attempts=0 且 locked_at=NOW()）退避 2s，避免紧循环空转（R2-F18 + G4）；
+	// 3) 失败重试任务（attempts>0）按 attempts^2*10s 指数退避（上限 5 分钟）。
+	err := r.db.WithContext(ctx).Raw(ragJobClaimSQL, workerID).Scan(&row).Error
 	if err != nil {
 		return nil, nil, fmt.Errorf("claim rag job: %w", err)
 	}
@@ -177,26 +204,71 @@ func (r *RagJobRepository) RequeueDeferred(ctx context.Context, jobID, workerID 
 	return nil
 }
 
-// CountRebuildUpsertJobs 统计指定 request_id + kb_id 下仍在运行（pending/processing）和已失败的 upsert 任务数（F6）。
-func (r *RagJobRepository) CountRebuildUpsertJobs(ctx context.Context, requestID, kbID string) (active int64, failed int64, err error) {
+// CountRebuildUpsertJobsTx 在事务内统计该 KB 的活跃/失败 upsert 任务：
+// 既包含本轮 request_id 的 staging upsert，也包含重建期间并发产生的普通/旧库 upsert（R2-F3 + G2）。
+func CountRebuildUpsertJobsTx(tx *gorm.DB, requestID, kbID, oldDatasetID string) (active int64, failed int64, err error) {
 	type agg struct {
 		Active int64
 		Failed int64
 	}
 	var row agg
-	err = r.db.WithContext(ctx).Raw(`
+	err = tx.Raw(`
 SELECT
-    COUNT(*) FILTER (WHERE status IN ('pending', 'processing')) AS active,
-    COUNT(*) FILTER (WHERE status = 'failed') AS failed
+    COUNT(*) FILTER (
+        WHERE status IN ('pending', 'processing')
+          AND (
+            payload->>'request_id' = ?
+            OR COALESCE(payload->>'dataset_id', '') = ''
+            OR payload->>'dataset_id' = ?
+          )
+    ) AS active,
+    COUNT(*) FILTER (
+        WHERE status = 'failed'
+          AND payload->>'request_id' = ?
+    ) AS failed
 FROM rag_jobs
-WHERE payload->>'request_id' = ?
-  AND payload->>'kb_id' = ?
+WHERE payload->>'kb_id' = ?
   AND payload->>'action' = 'upsert'
-`, requestID, kbID).Scan(&row).Error
+`, requestID, oldDatasetID, requestID, kbID).Scan(&row).Error
 	if err != nil {
 		return 0, 0, err
 	}
 	return row.Active, row.Failed, nil
+}
+
+// FindMissingRebuildReleaseIDsTx 在 KB 锁内比对当前最新已发布非目录文档快照与本轮 request_id 已完成的 upsert，
+// 返回尚未写入 staging dataset 的并发新发布 node_release_id 列表（R2-F3 + G2）。
+func FindMissingRebuildReleaseIDsTx(tx *gorm.DB, kbID, requestID string) ([]string, error) {
+	var missing []string
+	err := tx.Raw(`
+WITH latest_releases AS (
+    SELECT DISTINCT ON (node_id) id, type
+    FROM node_releases
+    WHERE kb_id = ?
+    ORDER BY node_id, updated_at DESC, id DESC
+)
+SELECT lr.id
+FROM latest_releases lr
+WHERE lr.type != ?
+  AND NOT EXISTS (
+    SELECT 1
+    FROM rag_jobs j
+    WHERE j.status = 'done'
+      AND j.payload->>'action' = 'upsert'
+      AND j.payload->>'kb_id' = ?
+      AND j.payload->>'request_id' = ?
+      AND j.payload->>'node_release_id' = lr.id
+  )
+`, kbID, domain.NodeTypeFolder, kbID, requestID).Scan(&missing).Error
+	if err != nil {
+		return nil, err
+	}
+	return missing, nil
+}
+
+// CountRebuildUpsertJobs 统计指定 request_id + kb_id 下仍在运行（pending/processing）和已失败的 upsert 任务数（F6）。
+func (r *RagJobRepository) CountRebuildUpsertJobs(ctx context.Context, requestID, kbID string) (active int64, failed int64, err error) {
+	return CountRebuildUpsertJobsTx(r.db.WithContext(ctx), requestID, kbID, "")
 }
 
 func (r *RagJobRepository) PurgeDone(ctx context.Context, before time.Time) (int64, error) {

@@ -64,7 +64,7 @@ func TestShouldSkipSyncedFileChecksImageSHAAndPublishStatus(t *testing.T) {
 		assert.False(t, needsPublish)
 	})
 
-	t.Run("unchanged md but missing newly configured translation language -> enqueue translate (F10)", func(t *testing.T) {
+	t.Run("unchanged md but missing newly configured translation language -> enqueue only missing langs with overwrite=false (F10/R2-F10)", func(t *testing.T) {
 		node := pgrepo.GitHubSyncedNode{
 			ID:               "n1",
 			SHA:              "md-sha-1",
@@ -72,15 +72,33 @@ func TestShouldSkipSyncedFileChecksImageSHAAndPublishStatus(t *testing.T) {
 			ImagesJSON:       []byte(`{"docs/stable.png:img-sha-1":"/static-file/k1"}`),
 			TranslationsJSON: []byte(`{"zh-CN":{"name":"指南","content":"正文"}}`),
 		}
-		d := evaluateSyncedFileSkip(node, "md-sha-1", tree, true, []string{"zh-CN", "en-US"})
+		d := evaluateSyncedFileSkip(node, "md-sha-1", tree, true, []string{"zh-CN", "en-US", "ja-JP"})
 		assert.True(t, d.skipFetch)
 		assert.False(t, d.needsPublish)
-		assert.True(t, d.needsTranslate)
+		assert.Equal(t, []string{"en-US", "ja-JP"}, d.missingTranslateLangs)
+
+		task := buildSyncedTranslateTask(d.missingTranslateLangs, "src-key", false)
+		assert.Equal(t, []string{"en-US", "ja-JP"}, task.langs)
+		assert.False(t, task.overwrite)
 
 		// When all configured target languages are present, no translate needed.
-		node.TranslationsJSON = []byte(`{"zh-CN":{"name":"指南","content":"正文"},"en-US":{"name":"Guide","content":"Body"}}`)
-		d2 := evaluateSyncedFileSkip(node, "md-sha-1", tree, true, []string{"zh-CN", "en-US"})
+		node.TranslationsJSON = []byte(`{"zh-CN":{"name":"指南","content":"正文"},"en-US":{"name":"Guide","content":"Body"},"ja-JP":{"name":"ガイド","content":"本文"}}`)
+		d2 := evaluateSyncedFileSkip(node, "md-sha-1", tree, true, []string{"zh-CN", "en-US", "ja-JP"})
 		assert.True(t, d2.skipFetch)
-		assert.False(t, d2.needsTranslate)
+		assert.Empty(t, d2.missingTranslateLangs)
+	})
+
+	t.Run("updated doc with existing non-empty AI summary preserves summary in SourceContentKey (R2-F9 + G3)", func(t *testing.T) {
+		title := "Deploy Guide"
+		newBody := "# Updated deploy body"
+		existingSummary := "AI generated summary retained across git push"
+
+		keyWithRealSummary := pgrepo.NodeSourceContentKey(title, newBody, existingSummary)
+		keyWithEmptySummary := pgrepo.NodeSourceContentKey(title, newBody, "")
+		assert.NotEqual(t, keyWithEmptySummary, keyWithRealSummary)
+
+		task := buildSyncedTranslateTask([]string{"en-US"}, keyWithRealSummary, true)
+		assert.Equal(t, keyWithRealSummary, task.sourceKey)
+		assert.True(t, task.overwrite)
 	})
 }

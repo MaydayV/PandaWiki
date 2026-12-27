@@ -163,10 +163,23 @@ func toPgTagsArray(tags []string) pq.StringArray {
 
 func (s *PGRAG) UpdateDocumentGroupIDs(ctx context.Context, datasetID string, docID string, groupIds []int) error {
 	groupArray := toPgDocumentGroupArray(groupIds)
-	return s.db.WithContext(ctx).
-		Model(&RagChunkRow{}).
-		Where("dataset_id = ? AND doc_id = ?", datasetID, docID).
-		Update("group_ids", groupArray).Error
+	query := s.db.WithContext(ctx).Model(&RagChunkRow{})
+	if strings.TrimSpace(docID) != "" {
+		// doc_id 为 node_release 全局唯一 UUID：跨活跃库与重建 staging 库同步更新权限，
+		// 避免切换数据集后新库仍保留旧权限（R2-F2）。
+		query = query.Where("doc_id = ?", docID)
+	} else {
+		query = query.Where("dataset_id = ? AND doc_id = ?", datasetID, docID)
+	}
+	return query.Update("group_ids", groupArray).Error
+}
+
+// ApplyGroupIDsToRows 在落库短事务内按节点最新权限覆盖分片 ACL（R2-F2）。
+func ApplyGroupIDsToRows(rows []RagChunkRow, groupIDs []int) {
+	groupArray := toPgDocumentGroupArray(groupIDs)
+	for i := range rows {
+		rows[i].GroupIDs = groupArray
+	}
 }
 
 type chunkDraft struct {
@@ -337,7 +350,12 @@ func (s *PGRAG) QueryRecords(ctx context.Context, req *QueryRecordsRequest) (str
 		preferredLang = detectQueryLanguage(rewritten)
 	}
 
-	candidates, err := s.searchHybridWithLangFallback(ctx, req.DatasetID, rewritten, vec, req.GroupIDs, preferredLang, req.SimilarityThreshold, pgVectorTopK)
+	maxPerDoc := req.MaxChunksPerDoc
+	if maxPerDoc <= 0 {
+		maxPerDoc = 3
+	}
+
+	candidates, err := s.searchHybridWithLangFallback(ctx, req.DatasetID, rewritten, vec, req.GroupIDs, preferredLang, req.SimilarityThreshold, maxPerDoc, pgVectorTopK)
 	if err != nil {
 		return rewritten, nil, err
 	}
@@ -359,10 +377,6 @@ func (s *PGRAG) QueryRecords(ctx context.Context, req *QueryRecordsRequest) (str
 		filtered = append(filtered, item)
 	}
 
-	maxPerDoc := req.MaxChunksPerDoc
-	if maxPerDoc <= 0 {
-		maxPerDoc = 3
-	}
 	docCount := make(map[string]int)
 	result := make([]*domain.NodeContentChunk, 0, pgVectorRetrieveK)
 	for _, item := range filtered {
@@ -691,9 +705,30 @@ func (s *PGRAG) hybridEnabled() bool {
 	return s.config.RAG.PG.HybridSearch
 }
 
+// countEffectiveCandidates 统计同时满足相似度阈值与每文档上限（maxPerDoc）的有效候选数（R2-F17），
+// 避免同一文档的 10 片弱译文看似填满配额，实则在单文档限额裁剪后仅剩 3 片却跳过了原文补召回。
+func countEffectiveCandidates(candidates []chunkCandidate, threshold float64, maxPerDoc int) int {
+	if maxPerDoc <= 0 {
+		maxPerDoc = 3
+	}
+	docCount := make(map[string]int)
+	valid := 0
+	for _, c := range candidates {
+		if threshold > 0 && c.Similarity < threshold {
+			continue
+		}
+		if docCount[c.DocID] >= maxPerDoc {
+			continue
+		}
+		docCount[c.DocID]++
+		valid++
+	}
+	return valid
+}
+
 // searchHybridWithLangFallback 优先按目标语种执行混合召回（Vector + Keyword RRF），
-// 当目标语种满足相似度阈值的有效候选不足时，优雅补召回默认语种并按质量合并，
-// 避免 10 条弱译文阻塞强原文召回（F16）。
+// 当目标语种满足相似度阈值且经单文档限额去重后的有效候选不足时，优雅补召回默认语种并按质量合并，
+// 避免同文档或弱译文占满名额阻塞强原文召回（F16 / R2-F17）。
 func (s *PGRAG) searchHybridWithLangFallback(
 	ctx context.Context,
 	datasetID, query string,
@@ -701,6 +736,7 @@ func (s *PGRAG) searchHybridWithLangFallback(
 	groupIDs []int,
 	preferredLang string,
 	threshold float64,
+	maxPerDoc int,
 	limit int,
 ) ([]chunkCandidate, error) {
 	if preferredLang == "" {
@@ -718,13 +754,7 @@ func (s *PGRAG) searchHybridWithLangFallback(
 	if err != nil {
 		return nil, err
 	}
-	validPreferred := 0
-	for _, c := range preferred {
-		if threshold <= 0 || c.Similarity >= threshold {
-			validPreferred++
-		}
-	}
-	if validPreferred >= pgVectorRetrieveK {
+	if countEffectiveCandidates(preferred, threshold, maxPerDoc) >= pgVectorRetrieveK {
 		return preferred, nil
 	}
 
@@ -732,7 +762,7 @@ func (s *PGRAG) searchHybridWithLangFallback(
 	if err != nil {
 		return nil, err
 	}
-	return combinePreferredAndFallback(preferred, fallback, threshold, limit), nil
+	return combinePreferredAndFallback(preferred, fallback, threshold, maxPerDoc, limit), nil
 }
 
 func (s *PGRAG) searchHybridForLang(
@@ -1033,13 +1063,18 @@ func fuseRRF(vectorCandidates, keywordCandidates []chunkCandidate, k float64, li
 	return out
 }
 
-// combinePreferredAndFallback 先保留过阈值的目标语种命中，再补充过阈值的默认语种命中，
-// 最后保留剩余低分候选供 reranker 兜底，避免弱译文占满名额导致强原文被截断（F16）。
-func combinePreferredAndFallback(preferred, fallback []chunkCandidate, threshold float64, limit int) []chunkCandidate {
+// combinePreferredAndFallback 先在单文档限额（maxPerDoc）内保留过阈值的目标语种命中，
+// 再补充过阈值的默认语种命中，最后保留剩余低分候选供 reranker 兜底，
+// 避免同文档多片或弱译文占满名额导致强原文被截断（F16 / R2-F17）。
+func combinePreferredAndFallback(preferred, fallback []chunkCandidate, threshold float64, maxPerDoc, limit int) []chunkCandidate {
+	if maxPerDoc <= 0 {
+		maxPerDoc = 3
+	}
 	seen := make(map[string]struct{}, len(preferred)+len(fallback))
+	docCount := make(map[string]int)
 	out := make([]chunkCandidate, 0, len(preferred)+len(fallback))
 
-	appendFiltered := func(items []chunkCandidate, wantAboveThreshold bool) bool {
+	appendFiltered := func(items []chunkCandidate, wantAboveThreshold, enforcePerDoc bool) bool {
 		for _, c := range items {
 			if _, ok := seen[c.ID]; ok {
 				continue
@@ -1048,7 +1083,11 @@ func combinePreferredAndFallback(preferred, fallback []chunkCandidate, threshold
 			if above != wantAboveThreshold {
 				continue
 			}
+			if enforcePerDoc && docCount[c.DocID] >= maxPerDoc {
+				continue
+			}
 			seen[c.ID] = struct{}{}
+			docCount[c.DocID]++
 			out = append(out, c)
 			if limit > 0 && len(out) >= limit {
 				return true
@@ -1057,21 +1096,21 @@ func combinePreferredAndFallback(preferred, fallback []chunkCandidate, threshold
 		return false
 	}
 
-	if appendFiltered(preferred, true) {
+	if appendFiltered(preferred, true, true) {
 		return out
 	}
-	if appendFiltered(fallback, true) {
+	if appendFiltered(fallback, true, true) {
 		return out
 	}
-	if appendFiltered(preferred, false) {
+	if appendFiltered(preferred, false, false) {
 		return out
 	}
-	_ = appendFiltered(fallback, false)
+	_ = appendFiltered(fallback, false, false)
 	return out
 }
 
 func mergeLangCandidates(preferred, fallback []chunkCandidate, limit int) []chunkCandidate {
-	return combinePreferredAndFallback(preferred, fallback, 0, limit)
+	return combinePreferredAndFallback(preferred, fallback, 0, 3, limit)
 }
 
 func detectQueryLanguage(query string) string {

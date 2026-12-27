@@ -1,11 +1,7 @@
 import React, { useEffect, useImperativeHandle, useRef, Ref } from 'react';
 import { Box, Stack, FormControlLabel, Checkbox } from '@mui/material';
 import importDoc from '@/assets/images/init/import.png';
-import {
-  getApiV1NodeList,
-  getApiV1NodeListGroupNav,
-  postApiV1Node,
-} from '@/request/Node';
+import { getApiV1NodeListGroupNav, postApiV1Node } from '@/request/Node';
 import { INIT_DOC_DATA } from './initData';
 import { useAppSelector } from '@/store';
 
@@ -15,7 +11,7 @@ interface Step3ImportProps {
 
 const Step3Import: React.FC<Step3ImportProps> = ({ ref }) => {
   const { kb_id } = useAppSelector(state => state.config);
-  // 记录已成功创建的样例文档 ID，部分失败重试时不重复创建已成功模板（F16/F25）。
+  // 仅记录本次向导会话内真实新建成功的样例文档 ID；禁止仅按标题同名认领已有用户草稿（F16/F25/R2-F14）。
   const createdIdsRef = useRef<Record<number, string>>({});
 
   useEffect(() => {
@@ -24,31 +20,17 @@ const Step3Import: React.FC<Step3ImportProps> = ({ ref }) => {
 
   const onSubmit = async () => {
     let nav_id = '';
-    const existingByName = new Map<string, string>();
     if (kb_id) {
       const res = await getApiV1NodeListGroupNav({ kb_id });
       const list = (res || []) as Array<{ nav_id?: string }>;
       nav_id = list?.[0]?.nav_id || '';
-
-      // 若上一次请求服务端已建好节点但网络响应丢失，先按同名查重复用，避免重复建模板（F25）。
-      const existingNodes = (await getApiV1NodeList({
-        kb_id,
-        nav_id: nav_id || undefined,
-      })) as Array<{ id?: string; name?: string }> | undefined;
-      for (const n of existingNodes || []) {
-        if (n?.name && n?.id && !existingByName.has(n.name)) {
-          existingByName.set(n.name, n.id);
-        }
-      }
     }
 
     const results: Record<'id', string>[] = [];
     for (let idx = 0; idx < INIT_DOC_DATA.length; idx++) {
       const template = INIT_DOC_DATA[idx];
-      const existingId =
-        createdIdsRef.current[idx] || existingByName.get(template.name);
+      const existingId = createdIdsRef.current[idx];
       if (existingId) {
-        createdIdsRef.current[idx] = existingId;
         results.push({ id: existingId });
         continue;
       }

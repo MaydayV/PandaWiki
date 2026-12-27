@@ -637,10 +637,27 @@ func (u *LLMUsecase) GetRankNodes(ctx context.Context, req GetRankNodesRequest) 
 		if err != nil {
 			return "", nil, fmt.Errorf("get nodes by ids failed: %w", err)
 		}
+		// 检索返回前二次复核节点最新 answerable 与访问组权限（R2-F1 + G1）：
+		// 防止历史存量分片或异步权限更新窗口导致已关闭/收紧权限的文档泄漏到问答上下文。
+		matchedNodeIDs := make([]string, 0, len(docIDNode))
+		for _, item := range docIDNode {
+			if item != nil && item.NodeID != "" {
+				matchedNodeIDs = append(matchedNodeIDs, item.NodeID)
+			}
+		}
+		matchedNodeIDs = lo.Uniq(matchedNodeIDs)
+		nodeACLMap, err := u.nodeRepo.GetNodeAnswerableGroupIDsMap(ctx, matchedNodeIDs)
+		if err != nil {
+			return "", nil, fmt.Errorf("verify node answerable acl failed: %w", err)
+		}
 		u.logger.Info("get node release by doc ids", log.Any("docIDNode", lo.Keys(docIDNode)))
 		for _, record := range records {
 			if nodeChunk, ok := rankedNodesMap[record.DocID]; !ok {
 				if docNode, ok := docIDNode[record.DocID]; ok {
+					allowedGroups, exists := nodeACLMap[docNode.NodeID]
+					if !isNodeAnswerableForGroups(allowedGroups, exists, req.GroupIDs) {
+						continue
+					}
 					rankNodeChunk := &domain.RankedNodeChunks{
 						NodeID:        docNode.NodeID,
 						NodeName:      docNode.Name,
@@ -658,6 +675,34 @@ func (u *LLMUsecase) GetRankNodes(ctx context.Context, req GetRankNodesRequest) 
 		}
 	}
 	return rewrittenQuery, rankedNodes, nil
+}
+
+// isNodeAnswerableForGroups 复核节点最新 answerable 权限与请求用户组是否匹配（R2-F1 + G1）：
+// 节点已删除(!exists) 或 closed/无组 partial(non-nil empty) 均拒绝；open(nil) 允许；partial 需与用户正整数访问组有交集。
+func isNodeAnswerableForGroups(allowedGroups []int, exists bool, userGroups []int) bool {
+	if !exists {
+		return false
+	}
+	if allowedGroups == nil {
+		return true
+	}
+	if len(allowedGroups) == 0 {
+		return false
+	}
+	allowedSet := make(map[int]struct{}, len(allowedGroups))
+	for _, g := range allowedGroups {
+		if g > 0 {
+			allowedSet[g] = struct{}{}
+		}
+	}
+	for _, ug := range userGroups {
+		if ug > 0 {
+			if _, ok := allowedSet[ug]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // formatMessageWithImages converts image paths to markdown format and appends to message

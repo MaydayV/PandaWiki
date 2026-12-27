@@ -30,6 +30,7 @@ const Summary = ({ open, onClose, updateDetail }: SummaryProps) => {
 
   const handleClose = () => {
     sseClientRef.current?.unsubscribe();
+    setGenerating(false);
     setEdit(false);
     setSummary('');
     onClose();
@@ -82,7 +83,12 @@ const Summary = ({ open, onClose, updateDetail }: SummaryProps) => {
 
   useEffect(() => {
     if (open) {
+      setGenerating(false);
+      setEdit(false);
       setSummary(nodeDetail?.meta?.summary || '');
+    } else {
+      sseClientRef.current?.unsubscribe();
+      setGenerating(false);
     }
   }, [open, nodeDetail]);
 

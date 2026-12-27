@@ -187,6 +187,22 @@ func formatHeadingBreadcrumb(ancestors []headingEntry) string {
 	return strings.Join(parts, " > ")
 }
 
+func isTokenBoundaryValidUTF8(encoding *tiktoken.Tiktoken, tokens []int, idx int) bool {
+	if idx <= 0 || idx >= len(tokens) {
+		return true
+	}
+	lookAhead := idx + 4
+	if lookAhead > len(tokens) {
+		lookAhead = len(tokens)
+	}
+	tail := []byte(encoding.Decode(tokens[idx:lookAhead]))
+	if len(tail) == 0 {
+		return true
+	}
+	// A valid UTF-8 rune boundary never starts with a continuation byte (10xxxxxx).
+	return utf8.RuneStart(tail[0])
+}
+
 func splitByTokenLimit(text string, maxTokens int) ([]string, error) {
 	encoding, err := tiktoken.GetEncoding("cl100k_base")
 	if err != nil {
@@ -197,51 +213,53 @@ func splitByTokenLimit(text string, maxTokens int) ([]string, error) {
 		return []string{text}, nil
 	}
 
-	// ~10% sliding overlap keeps boundary context intact while ensuring strict forward progress
-	// and aligning slice boundaries to valid multi-byte UTF-8 rune boundaries (F19).
+	// ~10% sliding overlap keeps boundary context intact while aligning both ends directly
+	// on UTF-8 byte/rune boundaries (never relying on U+FFFD detection) so multi-byte CJK/emoji
+	// characters are neither corrupted nor dropped (F19 / R2-F16).
 	overlap := maxTokens / 10
 	step := maxTokens - overlap
 	if step < 1 {
 		step = 1
 	}
 
-	sourceHasReplacement := strings.ContainsRune(text, utf8.RuneError)
 	result := make([]string, 0, (len(tokens)+step-1)/step)
 
 	for i := 0; i < len(tokens); {
-		// Align start forward past any partial leading UTF-8 bytes if needed.
 		start := i
+		for start < len(tokens) && !isTokenBoundaryValidUTF8(encoding, tokens, start) {
+			start++
+		}
+		if start >= len(tokens) {
+			break
+		}
+
 		end := start + maxTokens
 		if end > len(tokens) {
 			end = len(tokens)
 		}
-
-		// Extend end by up to 3 BPE tokens to complete any split multi-byte UTF-8 sequence.
-		decoded := encoding.Decode(tokens[start:end])
-		for !sourceHasReplacement && end < len(tokens) && end < start+maxTokens+3 && strings.HasSuffix(decoded, string(utf8.RuneError)) {
+		for end < len(tokens) && !isTokenBoundaryValidUTF8(encoding, tokens, end) {
 			end++
-			decoded = encoding.Decode(tokens[start:end])
 		}
-		if !sourceHasReplacement {
-			decoded = strings.TrimLeft(decoded, string(utf8.RuneError))
-			decoded = strings.TrimRight(decoded, string(utf8.RuneError))
-		}
-		if decoded != "" && utf8.ValidString(decoded) {
+
+		decoded := encoding.Decode(tokens[start:end])
+		if decoded != "" {
 			result = append(result, decoded)
 		}
 		if end >= len(tokens) {
 			break
 		}
 
-		next := i + step
-		// Advance next past a split multi-byte UTF-8 prefix while preserving strict monotonic progress.
-		if !sourceHasReplacement {
-			for next < end && next < len(tokens) && strings.HasPrefix(encoding.Decode(tokens[next:end]), string(utf8.RuneError)) {
-				next++
-			}
+		if overlap == 0 {
+			i = end
+			continue
 		}
-		if next <= i {
-			next = i + 1
+
+		next := start + step
+		for next > start && !isTokenBoundaryValidUTF8(encoding, tokens, next) {
+			next--
+		}
+		if next <= start {
+			next = end
 		}
 		i = next
 	}

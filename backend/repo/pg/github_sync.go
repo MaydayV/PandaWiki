@@ -48,32 +48,102 @@ func (r *GitHubSyncRepo) GetSetting(ctx context.Context, kbID string) (*domain.G
 	return &cfg, nil
 }
 
-// SaveSetting 写入（upsert）指定 KB 的 git 同步配置
-func (r *GitHubSyncRepo) SaveSetting(ctx context.Context, kbID string, cfg *domain.GitHubSyncSetting) error {
-	cfg.KBID = kbID
-	value, err := json.Marshal(cfg)
-	if err != nil {
-		return fmt.Errorf("marshal github sync setting failed: %w", err)
-	}
+// SaveSettingAtomic 在 FOR UPDATE 锁行事务内基于最新持久化记录原子合并运行态字段并严格自增 ConfigVersion，
+// 防止并发保存共享同一 ConfigVersion 绕过同步写回版本校验（R2-F13）。
+func (r *GitHubSyncRepo) SaveSettingAtomic(
+	ctx context.Context,
+	kbID string,
+	mutate func(existing *domain.GitHubSyncSetting) (*domain.GitHubSyncSetting, error),
+) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var count int64
-		if err := tx.Table("settings").
+		var setting domain.Setting
+		err := tx.Table("settings").
+			Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("kb_id = ? AND key = ?", kbID, domain.SettingGitHubSync).
-			Count(&count).Error; err != nil {
+			First(&setting).Error
+
+		var existing *domain.GitHubSyncSetting
+		hasRow := true
+		if err != nil {
+			if err == gorm.ErrRecordNotFound {
+				hasRow = false
+			} else {
+				return fmt.Errorf("lock github sync setting failed: %w", err)
+			}
+		} else {
+			var parsed domain.GitHubSyncSetting
+			if err := json.Unmarshal(setting.Value, &parsed); err != nil {
+				return fmt.Errorf("unmarshal github sync setting failed: %w", err)
+			}
+			parsed.KBID = setting.KBID
+			existing = &parsed
+		}
+
+		next, err := mutate(existing)
+		if err != nil {
 			return err
 		}
-		if count > 0 {
+		next.KBID = kbID
+		if existing != nil {
+			next.ConfigVersion = existing.ConfigVersion + 1
+		} else if next.ConfigVersion <= 0 {
+			next.ConfigVersion = 1
+		}
+
+		value, err := json.Marshal(next)
+		if err != nil {
+			return fmt.Errorf("marshal github sync setting failed: %w", err)
+		}
+		if hasRow {
 			return tx.Table("settings").
-				Where("kb_id = ? AND key = ?", kbID, domain.SettingGitHubSync).
+				Where("id = ?", setting.ID).
 				Update("value", value).Error
 		}
-		setting := domain.Setting{
+		newSetting := domain.Setting{
 			KBID:        kbID,
 			Key:         domain.SettingGitHubSync,
 			Value:       value,
 			Description: "github md sync config",
 		}
-		return tx.Table("settings").Create(&setting).Error
+		return tx.Table("settings").Create(&newSetting).Error
+	})
+}
+
+// markGitHubSyncPendingPublishTx 在已有事务内将指定 KB 的 github_sync 设置标记为存在待发布删除，
+// 确保孤儿删除后若进程崩溃或发布失败，下一轮同步绝不会漏发（R2-F12 + R2-F20）。
+func markGitHubSyncPendingPublishTx(tx *gorm.DB, kbID string) error {
+	var setting domain.Setting
+	err := tx.Table("settings").
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("kb_id = ? AND key = ?", kbID, domain.SettingGitHubSync).
+		First(&setting).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil
+		}
+		return err
+	}
+	var cfg domain.GitHubSyncSetting
+	if err := json.Unmarshal(setting.Value, &cfg); err != nil {
+		return err
+	}
+	if cfg.LastSyncHasPendingPublish && cfg.LastSyncHasPendingWork {
+		return nil
+	}
+	cfg.LastSyncHasPendingPublish = true
+	cfg.LastSyncHasPendingWork = true
+	value, err := json.Marshal(&cfg)
+	if err != nil {
+		return err
+	}
+	return tx.Table("settings").Where("id = ?", setting.ID).Update("value", value).Error
+}
+
+// SaveSetting 写入（upsert）指定 KB 的 git 同步配置
+func (r *GitHubSyncRepo) SaveSetting(ctx context.Context, kbID string, cfg *domain.GitHubSyncSetting) error {
+	return r.SaveSettingAtomic(ctx, kbID, func(_ *domain.GitHubSyncSetting) (*domain.GitHubSyncSetting, error) {
+		cp := *cfg
+		return &cp, nil
 	})
 }
 
@@ -133,6 +203,7 @@ type GitHubSyncedNode struct {
 	ParentID         string `gorm:"column:parent_id"`
 	Path             string `gorm:"column:path"`
 	SHA              string `gorm:"column:sha"`
+	Summary          string `gorm:"column:summary"`
 	Type             int    `gorm:"column:type"`
 	Status           int    `gorm:"column:status"`
 	ImagesJSON       []byte `gorm:"column:images_json"`
@@ -143,7 +214,7 @@ type GitHubSyncedNode struct {
 func (r *GitHubSyncRepo) GetSyncedNodes(ctx context.Context, kbID, repoFullName string) ([]GitHubSyncedNode, error) {
 	var nodes []GitHubSyncedNode
 	err := r.db.WithContext(ctx).Model(&domain.Node{}).
-		Select("id, name, nav_id, parent_id, type, status, meta->'github_sync'->>'path' as path, meta->'github_sync'->>'sha' as sha, meta->'github_sync'->'images' as images_json, meta->'translations' as translations_json").
+		Select("id, name, nav_id, parent_id, type, status, COALESCE(meta->>'summary', '') as summary, meta->'github_sync'->>'path' as path, meta->'github_sync'->>'sha' as sha, meta->'github_sync'->'images' as images_json, meta->'translations' as translations_json").
 		Where("kb_id = ? AND meta->'github_sync'->>'repo' = ?", kbID, repoFullName).
 		Find(&nodes).Error
 	if err != nil {

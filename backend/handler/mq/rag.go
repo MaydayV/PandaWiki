@@ -28,19 +28,17 @@ type RAGMQHandler struct {
 	rag          rag.RAGService
 	nodeRepo     *pg.NodeRepository
 	kbRepo       *pg.KnowledgeBaseRepository
-	ragJobRepo   *pg.RagJobRepository
 	llmUsecase   *usecase.LLMUsecase
 	modelUsecase *usecase.ModelUsecase
 }
 
-func NewRAGMQHandler(config *config.Config, logger *log.Logger, rag rag.RAGService, nodeRepo *pg.NodeRepository, kbRepo *pg.KnowledgeBaseRepository, ragJobRepo *pg.RagJobRepository, llmUsecase *usecase.LLMUsecase, modelUsecase *usecase.ModelUsecase) (*RAGMQHandler, error) {
+func NewRAGMQHandler(config *config.Config, logger *log.Logger, rag rag.RAGService, nodeRepo *pg.NodeRepository, kbRepo *pg.KnowledgeBaseRepository, llmUsecase *usecase.LLMUsecase, modelUsecase *usecase.ModelUsecase) (*RAGMQHandler, error) {
 	return &RAGMQHandler{
 		config:       config,
 		logger:       logger.WithModule("mq.rag"),
 		rag:          rag,
 		nodeRepo:     nodeRepo,
 		kbRepo:       kbRepo,
-		ragJobRepo:   ragJobRepo,
 		llmUsecase:   llmUsecase,
 		modelUsecase: modelUsecase,
 	}, nil
@@ -100,12 +98,16 @@ func (h *RAGMQHandler) ProcessVectorRequest(ctx context.Context, request *domain
 		}
 
 		if h.config.RAG.Provider == "pg" {
-			if err := h.markNodeRagRunning(ctx, nodeRelease.NodeID); err != nil {
+			if err := h.markNodeRagRunning(ctx, request.KBID, nodeRelease.NodeID, nodeRelease.ID); err != nil {
+				if errors.Is(err, pg.ErrRagJobOwnershipLost) {
+					return err
+				}
 				h.logger.Error("update node rag running failed", log.Error(err))
 			}
 		}
 
 		// 目标 dataset：重建任务可显式指定 staging dataset_id，避免提前切换导致搜索真空（F6）。
+		isRebuildStaging := strings.TrimSpace(request.DatasetID) != ""
 		targetDatasetID := strings.TrimSpace(request.DatasetID)
 		if targetDatasetID == "" {
 			targetDatasetID = kb.DatasetID
@@ -129,38 +131,62 @@ func (h *RAGMQHandler) ProcessVectorRequest(ctx context.Context, request *domain
 		}
 
 		if pgRAG, ok := h.rag.(*rag.PGRAG); ok {
-			// F5：重计算（切块 + Embedding）在锁外完成；落库短事务内校验租约与最新版本后一次性原子落盘。
-			rows, err := pgRAG.PrepareUpsertRows(ctx, upsertReq)
-			if err != nil {
-				if h.config.RAG.Provider == "pg" {
-					_ = h.markNodeRagFailed(ctx, nodeRelease.NodeID, err.Error())
-				}
-				return fmt.Errorf("prepare node content vector failed: %w", err)
-			}
-
+			// F5 / R2-F2 / R2-F3：重计算（切块 + Embedding）在锁外完成；
+			// 落库短事务内校验租约、最新版本、重读最新权限并核对活跃 dataset_id；
+			// 若普通写入期间触发零真空切库（ErrDatasetSwitched），立即按最新 dataset_id 重算重试一次。
 			lease, _ := domain.RagJobLeaseFromContext(ctx)
-			superseded, err := h.nodeRepo.CommitNodeReleaseUpsertTx(ctx, pg.CommitNodeReleaseUpsertParams{
-				KBID:            request.KBID,
-				NodeID:          nodeRelease.NodeID,
-				NodeReleaseID:   nodeRelease.ID,
-				DocID:           docID,
-				TargetDatasetID: targetDatasetID,
-				DedupeKey:       dedupeKey,
-				RequestID:       request.RequestID,
-				Lease:           lease,
-				WriteChunksTx: func(tx *gorm.DB) error {
-					return pgRAG.ReplaceDocChunksTx(tx, targetDatasetID, docID, rows)
-				},
-				DeleteOldTx: func(tx *gorm.DB, datasetID string, oldDocIDs []string) error {
-					return pgRAG.DeleteRecordsTx(tx, datasetID, oldDocIDs)
-				},
-			})
+			var superseded bool
+			for attempt := 0; attempt < 2; attempt++ {
+				if attempt > 0 {
+					kb, err = h.kbRepo.GetKnowledgeBaseByID(ctx, request.KBID)
+					if err != nil {
+						return fmt.Errorf("reload kb after dataset switch failed: %w", err)
+					}
+					targetDatasetID = kb.DatasetID
+					upsertReq.DatasetID = targetDatasetID
+				}
+				rows, prepErr := pgRAG.PrepareUpsertRows(ctx, upsertReq)
+				if prepErr != nil {
+					if h.config.RAG.Provider == "pg" {
+						_ = h.markNodeRagFailed(ctx, request.KBID, nodeRelease.NodeID, nodeRelease.ID, prepErr.Error())
+					}
+					return fmt.Errorf("prepare node content vector failed: %w", prepErr)
+				}
+
+				superseded, err = h.nodeRepo.CommitNodeReleaseUpsertTx(ctx, pg.CommitNodeReleaseUpsertParams{
+					KBID:             request.KBID,
+					NodeID:           nodeRelease.NodeID,
+					NodeReleaseID:    nodeRelease.ID,
+					DocID:            docID,
+					TargetDatasetID:  targetDatasetID,
+					OldDatasetID:     request.OldDatasetID,
+					IsRebuildStaging: isRebuildStaging,
+					DedupeKey:        dedupeKey,
+					RequestID:        request.RequestID,
+					Lease:            lease,
+					WriteChunksTx: func(tx *gorm.DB, latestGroupIDs []int) error {
+						// R2-F2：在 node 行锁内以最新权限覆写分片 group_ids，杜绝覆盖刚刚收紧的权限。
+						rag.ApplyGroupIDsToRows(rows, latestGroupIDs)
+						return pgRAG.ReplaceDocChunksTx(tx, targetDatasetID, docID, rows)
+					},
+					DeleteOldTx: func(tx *gorm.DB, datasetID string, oldDocIDs []string) error {
+						return pgRAG.DeleteRecordsTx(tx, datasetID, oldDocIDs)
+					},
+				})
+				if errors.Is(err, pg.ErrDatasetSwitched) && !isRebuildStaging && attempt == 0 {
+					h.logger.Info("kb dataset switched during upsert, retrying against latest dataset",
+						log.String("kb_id", request.KBID),
+						log.String("node_release_id", nodeRelease.ID))
+					continue
+				}
+				break
+			}
 			if err != nil {
 				if errors.Is(err, pg.ErrRagJobOwnershipLost) {
 					return err
 				}
 				if h.config.RAG.Provider == "pg" {
-					_ = h.markNodeRagFailed(ctx, nodeRelease.NodeID, err.Error())
+					_ = h.markNodeRagFailed(ctx, request.KBID, nodeRelease.NodeID, nodeRelease.ID, err.Error())
 				}
 				return fmt.Errorf("commit node content vector failed: %w", err)
 			}
@@ -201,30 +227,83 @@ func (h *RAGMQHandler) ProcessVectorRequest(ctx context.Context, request *domain
 			log.String("request_id", request.RequestID),
 			log.String("dedupe_key", dedupeKey))
 	case "switch_dataset":
-		// 零真空重建收尾（F6）：等待同批次所有 upsert 全部完成后，才原子切换 KB 读指针并清理旧 dataset。
+		// 零真空重建收尾（F6 / R2-F3 + G2 / R2-F6）：
+		// 1) 若为模型切换触发的重建，先校验代次匹配，拒绝过期代次切库；
+		// 2) 在 knowledge_bases FOR UPDATE 锁内原子校验：无在途 upsert、无失败 upsert、无漏掉的并发新发布文档；
+		//    若发现并发新发布文档未进入 staging，在锁内自动补齐 upsert 并延迟切库，杜绝并发发布丢失；
+		// 3) 切换成功且属 embedding 重建时推进 ActiveEmbedding / 清理 Rebuild 状态。
 		if request.RequestID == "" || request.DatasetID == "" || request.KBID == "" {
 			return nil
 		}
-		if h.ragJobRepo != nil {
-			active, failed, err := h.ragJobRepo.CountRebuildUpsertJobs(ctx, request.RequestID, request.KBID)
-			if err != nil {
-				return fmt.Errorf("count rebuild upsert jobs failed: %w", err)
+		if request.RebuildScope == "embedding" && h.modelUsecase != nil {
+			validGen, genErr := h.modelUsecase.ValidateEmbeddingRebuildGeneration(ctx, request.RequestID, request.KBID, request.DatasetID)
+			if genErr != nil {
+				return fmt.Errorf("validate rebuild generation failed: %w", genErr)
 			}
-			if active > 0 {
-				return pg.ErrRagJobDeferred
-			}
-			if failed > 0 {
-				return fmt.Errorf("rebuild request %s has %d failed upsert job(s); keeping previous dataset active", request.RequestID, failed)
+			if !validGen {
+				h.logger.Info("stale rebuild switch_dataset ignored due to generation mismatch",
+					log.String("kb_id", request.KBID),
+					log.String("request_id", request.RequestID),
+					log.String("dataset_id", request.DatasetID))
+				return nil
 			}
 		}
-		switched, err := h.kbRepo.SwitchDatasetIDIfMatch(ctx, request.KBID, request.OldDatasetID, request.DatasetID, func(tx *gorm.DB, oldDatasetID string) error {
+		switched, deferred, err := h.kbRepo.SwitchDatasetIDIfMatch(ctx, request.KBID, request.OldDatasetID, request.DatasetID, func(tx *gorm.DB, currentDatasetID string) (bool, error) {
+			active, failed, countErr := pg.CountRebuildUpsertJobsTx(tx, request.RequestID, request.KBID, currentDatasetID)
+			if countErr != nil {
+				return false, fmt.Errorf("count rebuild upsert jobs failed: %w", countErr)
+			}
+			if active > 0 {
+				return false, nil
+			}
+			if failed > 0 {
+				return false, fmt.Errorf("rebuild request %s has %d failed upsert job(s); keeping previous dataset active", request.RequestID, failed)
+			}
+
+			missingReleaseIDs, missErr := pg.FindMissingRebuildReleaseIDsTx(tx, request.KBID, request.RequestID)
+			if missErr != nil {
+				return false, fmt.Errorf("find missing rebuild releases failed: %w", missErr)
+			}
+			if len(missingReleaseIDs) > 0 {
+				backfillReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(missingReleaseIDs))
+				for _, releaseID := range missingReleaseIDs {
+					backfillReqs = append(backfillReqs, &domain.NodeReleaseVectorRequest{
+						KBID:          request.KBID,
+						NodeReleaseID: releaseID,
+						DatasetID:     request.DatasetID,
+						OldDatasetID:  currentDatasetID,
+						RebuildScope:  request.RebuildScope,
+						Action:        "upsert",
+						Force:         true,
+						RequestID:     request.RequestID,
+					})
+				}
+				if enqErr := pg.EnqueueRagJobsTx(tx, backfillReqs); enqErr != nil {
+					return false, fmt.Errorf("enqueue concurrent publish backfill failed: %w", enqErr)
+				}
+				// 返回 ready=false 且 err=nil，让事务提交补齐入队任务，外层随后返回 ErrRagJobDeferred 等待其完成后切库。
+				return false, nil
+			}
+			return true, nil
+		}, func(tx *gorm.DB, oldDatasetID string) error {
 			if pgRAG, ok := h.rag.(*rag.PGRAG); ok {
 				return pgRAG.DeleteKnowledgeBaseTx(tx, oldDatasetID)
 			}
 			return h.rag.DeleteKnowledgeBase(ctx, oldDatasetID)
 		})
 		if err != nil {
+			if errors.Is(err, pg.ErrRagJobOwnershipLost) {
+				return err
+			}
 			return fmt.Errorf("switch dataset failed: %w", err)
+		}
+		if deferred {
+			return pg.ErrRagJobDeferred
+		}
+		if switched && request.RebuildScope == "embedding" && h.modelUsecase != nil {
+			if compErr := h.modelUsecase.CompleteEmbeddingRebuildForKB(ctx, request.RequestID, request.KBID); compErr != nil {
+				return fmt.Errorf("complete embedding rebuild progress failed: %w", compErr)
+			}
 		}
 		h.logger.Info("rebuild dataset switch completed",
 			log.String("kb_id", request.KBID),
@@ -362,15 +441,30 @@ func (h *RAGMQHandler) processTranslateRequest(ctx context.Context, request *dom
 		newTranslations[targetLang] = *translated
 	}
 
-	_, latestStatus, applied, err := h.nodeRepo.MergeNodeTranslationsWithContentKey(
+	var publishRelease *domain.KBRelease
+	if request.AutoPublish {
+		publishRelease = &domain.KBRelease{
+			ID:          uuid.New().String(),
+			KBID:        request.KBID,
+			Tag:         fmt.Sprintf("auto-translation-%s", time.Now().Format("20060102150405")),
+			Message:     fmt.Sprintf("Auto publish translated content for node %s", request.NodeID),
+			PublisherId: "github_sync",
+			CreatedAt:   time.Now(),
+		}
+	}
+
+	// R2-F8 / R2-F10 / R2-F11：按 request.Overwrite 控制是否覆写已有人工译文，
+	// 并在单事务内同时完成租约校验、源内容版本校验、译文合并与按需发布。
+	_, _, applied, _, err := h.kbRepo.MergeAndPublishNodeTranslationsAtomic(
 		ctx,
 		request.KBID,
 		request.NodeID,
 		"github_sync",
 		newTranslations,
-		true,
+		request.Overwrite,
 		dedupeKey,
 		sourceKey,
+		publishRelease,
 	)
 	if err != nil {
 		if errors.Is(err, pg.ErrStaleTranslationSource) {
@@ -378,13 +472,10 @@ func (h *RAGMQHandler) processTranslateRequest(ctx context.Context, request *dom
 				log.String("node_id", request.NodeID))
 			return nil
 		}
-		return fmt.Errorf("merge node translations failed: %w", err)
-	}
-
-	if request.AutoPublish && (len(applied) > 0 || latestStatus != domain.NodeStatusPublished) {
-		if err := h.publishTranslatedNode(ctx, request.KBID, request.NodeID); err != nil {
+		if errors.Is(err, pg.ErrRagJobOwnershipLost) {
 			return err
 		}
+		return fmt.Errorf("merge and publish node translations failed: %w", err)
 	}
 
 	h.logger.Info("async auto-translate node success",
@@ -546,21 +637,17 @@ func summaryContentKey(node *domain.Node) string {
 	return fmt.Sprintf("summary:%x", sum)
 }
 
-func (h *RAGMQHandler) markNodeRagRunning(ctx context.Context, nodeID string) error {
-	return h.nodeRepo.Update(ctx, nodeID, map[string]interface{}{
-		"rag_info": domain.RagInfo{
-			Status:  consts.NodeRagStatusRunning,
-			Message: "indexing in pgvector",
-		},
+func (h *RAGMQHandler) markNodeRagRunning(ctx context.Context, kbID, nodeID, nodeReleaseID string) error {
+	return h.nodeRepo.MarkNodeRagStatusIfLatestAndLeased(ctx, kbID, nodeID, nodeReleaseID, domain.RagInfo{
+		Status:  consts.NodeRagStatusRunning,
+		Message: "indexing in pgvector",
 	})
 }
 
-func (h *RAGMQHandler) markNodeRagFailed(ctx context.Context, nodeID string, message string) error {
-	return h.nodeRepo.Update(ctx, nodeID, map[string]interface{}{
-		"rag_info": domain.RagInfo{
-			Status:   consts.NodeRagStatusFailed,
-			Message:  message,
-			SyncedAt: time.Now(),
-		},
+func (h *RAGMQHandler) markNodeRagFailed(ctx context.Context, kbID, nodeID, nodeReleaseID string, message string) error {
+	return h.nodeRepo.MarkNodeRagStatusIfLatestAndLeased(ctx, kbID, nodeID, nodeReleaseID, domain.RagInfo{
+		Status:   consts.NodeRagStatusFailed,
+		Message:  message,
+		SyncedAt: time.Now(),
 	})
 }

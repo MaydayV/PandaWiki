@@ -78,9 +78,19 @@ const Summary = ({ open, data, kb_id, onClose, refresh }: SummaryProps) => {
       });
   };
 
+  const handleClose = () => {
+    sseClientRef.current?.unsubscribe();
+    setGenerating(false);
+    onClose();
+  };
+
   useEffect(() => {
     if (open) {
+      setGenerating(false);
       setSummary(data.summary || '');
+    } else {
+      sseClientRef.current?.unsubscribe();
+      setGenerating(false);
     }
   }, [open, data]);
 
@@ -93,10 +103,7 @@ const Summary = ({ open, data, kb_id, onClose, refresh }: SummaryProps) => {
   return (
     <Modal
       open={open}
-      onCancel={() => {
-        sseClientRef.current?.unsubscribe();
-        onClose();
-      }}
+      onCancel={handleClose}
       disableEscapeKeyDown
       title={'文档摘要'}
       onOk={handleOk}
@@ -127,13 +134,7 @@ const Summary = ({ open, data, kb_id, onClose, refresh }: SummaryProps) => {
             AI 生成
           </Button>
           <Stack direction={'row'} alignItems={'center'} gap={2}>
-            <Button
-              onClick={() => {
-                sseClientRef.current?.unsubscribe();
-                onClose();
-              }}
-              sx={{ color: 'text.primary' }}
-            >
+            <Button onClick={handleClose} sx={{ color: 'text.primary' }}>
               取消
             </Button>
             <Button

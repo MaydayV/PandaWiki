@@ -155,9 +155,37 @@ func TestCombinePreferredAndFallbackRescuesStrongDefaultOverWeakTranslations(t *
 		{ID: "strong-src", DocID: "doc-src", Content: "exact source match", Similarity: 0.85},
 	}
 
-	merged := combinePreferredAndFallback(weakTranslated, strongDefault, 0.2, 10)
+	merged := combinePreferredAndFallback(weakTranslated, strongDefault, 0.2, 3, 10)
 	require.NotEmpty(t, merged)
 	assert.Equal(t, "strong-src", merged[0].ID)
+}
+
+func TestPerDocCapTriggersFallbackAndRescuesStrongSourceOverSameDocTranslations(t *testing.T) {
+	sameDocTranslated := make([]chunkCandidate, 10)
+	for i := range sameDocTranslated {
+		sameDocTranslated[i] = chunkCandidate{
+			ID:         fmt.Sprintf("same-doc-tr-%d", i),
+			DocID:      "doc-same",
+			Content:    "same doc translation chunk",
+			Similarity: 0.35,
+		}
+	}
+	strongDefault := []chunkCandidate{
+		{ID: "strong-src", DocID: "doc-src", Content: "exact source match", Similarity: 0.92},
+	}
+
+	// 10 chunks from 1 doc collapse to 3 under maxPerDoc=3, which is < pgVectorRetrieveK(10) -> must fallback.
+	assert.Equal(t, 3, countEffectiveCandidates(sameDocTranslated, 0.2, 3))
+
+	merged := combinePreferredAndFallback(sameDocTranslated, strongDefault, 0.2, 3, 10)
+	var foundStrong bool
+	for _, c := range merged {
+		if c.ID == "strong-src" {
+			foundStrong = true
+			break
+		}
+	}
+	assert.True(t, foundStrong, "strong source chunk must be included after per-doc cap on same-doc translations")
 }
 
 type stubManualModelProvider struct {

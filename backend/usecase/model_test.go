@@ -148,6 +148,7 @@ func (f *fakeRAGPublisher) AsyncUpdateNodeReleaseVector(_ context.Context, reqs 
 
 type fakeRAGStore struct {
 	defaultEmbedding *domain.Model
+	upsertedModels   map[domain.ModelType]*domain.Model
 	validateErr      error
 	createdDatasets  int
 	deletedDatasets  []string
@@ -183,8 +184,12 @@ func (f *fakeRAGStore) AddModel(_ context.Context, m *domain.Model) (string, err
 }
 func (f *fakeRAGStore) UpdateModel(_ context.Context, _ *domain.Model) error { return nil }
 func (f *fakeRAGStore) UpsertModel(_ context.Context, m *domain.Model) error {
+	if f.upsertedModels == nil {
+		f.upsertedModels = make(map[domain.ModelType]*domain.Model)
+	}
+	cp := *m
+	f.upsertedModels[m.Type] = &cp
 	if m.Type == domain.ModelTypeEmbedding {
-		cp := *m
 		f.defaultEmbedding = &cp
 	}
 	return nil
@@ -339,11 +344,81 @@ func TestEmbeddingRebuildPersistsAndResumesWithSameRequestID(t *testing.T) {
 	assert.Equal(t, "ds-old", pub.published[1].OldDatasetID)
 	assert.Equal(t, firstRequestID, pub.published[1].RequestID)
 
+	// R2-F6: Rebuild stays persisted (Enqueued=true) until switch_dataset actually commits for all KBs.
+	var enqueued storedModelSetting
+	require.NoError(t, json.Unmarshal(settingRepo.raw, &enqueued))
+	require.NotNil(t, enqueued.Rebuild)
+	assert.True(t, enqueued.Rebuild.Enqueued)
+	assert.Equal(t, firstRequestID, enqueued.Rebuild.RequestID)
+	assert.Equal(t, "bge-m3", enqueued.ActiveEmbedding.Model)
+
+	// Generation check accepts active generation and rejects stale ones.
+	valid, err := u.ValidateEmbeddingRebuildGeneration(context.Background(), firstRequestID, "kb-1", "ds-new")
+	require.NoError(t, err)
+	assert.True(t, valid)
+	stale, err := u.ValidateEmbeddingRebuildGeneration(context.Background(), "old-req-id", "kb-1", "ds-new")
+	require.NoError(t, err)
+	assert.False(t, stale)
+
+	// Completing switch_dataset for kb-1 finalizes ActiveEmbedding and clears Rebuild.
+	require.NoError(t, u.CompleteEmbeddingRebuildForKB(context.Background(), firstRequestID, "kb-1"))
+
 	var after storedModelSetting
 	require.NoError(t, json.Unmarshal(settingRepo.raw, &after))
 	assert.Nil(t, after.Rebuild)
 	require.NotNil(t, after.ActiveEmbedding)
 	assert.Equal(t, "bge-large-zh-v1.5", after.ActiveEmbedding.Model)
+}
+
+func TestSwitchModeRejectsWrongDimensionWithoutPersistingMode(t *testing.T) {
+	ragStore := &fakeRAGStore{
+		validateErr: errors.New("embedding dimension mismatch: got 768 want 1024"),
+	}
+	u, settingRepo, pub, _ := newTestModelUsecase(storedModelSetting{
+		ModelModeSetting: domain.ModelModeSetting{
+			Mode:           consts.ModelSettingModeAuto,
+			AutoModeAPIKey: "auto-key",
+		},
+		ActiveEmbedding: &embeddingIdentity{
+			Model:    consts.GetAutoModeDefaultModel(string(domain.ModelTypeEmbedding)),
+			Provider: domain.ModelProviderBrandBaiZhiCloud,
+			BaseURL:  consts.AutoModeBaseURL,
+		},
+	}, ragStore)
+
+	// Switching from auto to manual with wrong-dimension embedding must fail BEFORE persisting manual mode (R2-F5).
+	err := u.SwitchMode(context.Background(), &domain.SwitchModeReq{
+		Mode: string(consts.ModelSettingModeManual),
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "768")
+	assert.Empty(t, pub.published)
+
+	var persisted storedModelSetting
+	require.NoError(t, json.Unmarshal(settingRepo.raw, &persisted))
+	assert.Equal(t, consts.ModelSettingModeAuto, persisted.Mode)
+}
+
+func TestRecoverPendingRebuildPreservesCustomChatModel(t *testing.T) {
+	ragStore := &fakeRAGStore{}
+	autoEmb := &embeddingIdentity{
+		Model:    consts.GetAutoModeDefaultModel(string(domain.ModelTypeEmbedding)),
+		Provider: domain.ModelProviderBaiZhiCloudModelStore,
+		BaseURL:  consts.AutoModeModelStoreBaseURL,
+	}
+	u, _, _, _ := newTestModelUsecase(storedModelSetting{
+		ModelModeSetting: domain.ModelModeSetting{
+			Mode:             consts.ModelSettingModeAuto,
+			AutoModeAPIKey:   "auto-key",
+			AutoModeProvider: domain.ModelProviderBaiZhiCloudModelStore,
+			ChatModel:        "qwen3.5-custom-rewrite",
+		},
+		ActiveEmbedding: autoEmb,
+	}, ragStore)
+
+	require.NoError(t, u.RecoverPendingRebuild(context.Background()))
+	require.NotNil(t, ragStore.upsertedModels[domain.ModelTypeChat])
+	assert.Equal(t, "qwen3.5-custom-rewrite", ragStore.upsertedModels[domain.ModelTypeChat].Model)
 }
 
 func TestEmbeddingRebuildSwitchBackToOldModelIssuesFreshRequestID(t *testing.T) {

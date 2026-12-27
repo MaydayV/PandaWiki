@@ -97,3 +97,18 @@ func TestTruncateRunesPreservesUTF8(t *testing.T) {
 	assert.True(t, strings.HasSuffix(got, "..."))
 	assert.Equal(t, 503, len([]rune(got)))
 }
+
+func TestIsNodeAnswerableForGroupsEnforcesACLDefenseInDepth(t *testing.T) {
+	// Deleted node is denied even for open/group callers.
+	assert.False(t, isNodeAnswerableForGroups(nil, false, []int{1}))
+	// Open node (nil) allows anyone including anonymous empty group slice.
+	assert.True(t, isNodeAnswerableForGroups(nil, true, nil))
+	assert.True(t, isNodeAnswerableForGroups(nil, true, []int{}))
+	// Closed or empty-partial node (non-nil empty) denies everyone.
+	assert.False(t, isNodeAnswerableForGroups([]int{}, true, nil))
+	assert.False(t, isNodeAnswerableForGroups([]int{}, true, []int{1, 2}))
+	// Partial node requires matching positive group ID.
+	assert.False(t, isNodeAnswerableForGroups([]int{10, 20}, true, []int{}))
+	assert.False(t, isNodeAnswerableForGroups([]int{10, 20}, true, []int{5}))
+	assert.True(t, isNodeAnswerableForGroups([]int{10, 20}, true, []int{5, 20}))
+}

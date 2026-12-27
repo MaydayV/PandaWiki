@@ -191,7 +191,7 @@ func createApp() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	ragmqHandler, err := mq2.NewRAGMQHandler(configConfig, logger, ragService, nodeRepository, knowledgeBaseRepository, ragJobRepository, llmUsecase, modelUsecase)
+	ragmqHandler, err := mq2.NewRAGMQHandler(configConfig, logger, ragService, nodeRepository, knowledgeBaseRepository, llmUsecase, modelUsecase)
 	if err != nil {
 		return nil, err
 	}

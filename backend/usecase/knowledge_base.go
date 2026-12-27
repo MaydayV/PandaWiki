@@ -750,6 +750,7 @@ func (u *KnowledgeBaseUsecase) ReindexRAG(ctx context.Context, kbID string, recr
 			KBID:          kbID,
 			NodeReleaseID: release.ID,
 			DatasetID:     targetDatasetID,
+			OldDatasetID:  oldDatasetID,
 			Action:        "upsert",
 			Force:         true,
 			RequestID:     rebuildRequestID,

@@ -374,16 +374,22 @@ func (r *NodeRepository) GetByID(ctx context.Context, id, kbId string) (*v1.Node
 }
 
 func (r *NodeRepository) Delete(ctx context.Context, kbID string, ids []string) ([]string, error) {
-	return r.deleteNodes(ctx, kbID, ids, false)
+	return r.deleteNodes(ctx, kbID, ids, false, false)
 }
 
 // DeleteAndEnqueueRagDelete 在同一数据库事务中删除节点、备份/删除 release 并直接写入 PG rag_jobs
 // 删除任务，避免崩溃或内存丢失导致向量库残留僵尸分片。
 func (r *NodeRepository) DeleteAndEnqueueRagDelete(ctx context.Context, kbID string, ids []string) ([]string, error) {
-	return r.deleteNodes(ctx, kbID, ids, true)
+	return r.deleteNodes(ctx, kbID, ids, true, false)
 }
 
-func (r *NodeRepository) deleteNodes(ctx context.Context, kbID string, ids []string, enqueueRagDelete bool) ([]string, error) {
+// DeleteGitHubOrphanAndMarkPendingPublish 在删除孤儿文档与入队 PG rag_jobs 清理的同一事务内
+// 持久化 github_sync 的待发布标记，防止删后发布前崩溃导致下一轮漏发（R2-F12 + R2-F20）。
+func (r *NodeRepository) DeleteGitHubOrphanAndMarkPendingPublish(ctx context.Context, kbID string, ids []string) ([]string, error) {
+	return r.deleteNodes(ctx, kbID, ids, true, true)
+}
+
+func (r *NodeRepository) deleteNodes(ctx context.Context, kbID string, ids []string, enqueueRagDelete, markGitHubSyncPendingPublish bool) ([]string, error) {
 	docIDs := make([]string, 0)
 	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// recursively collect all child node IDs
@@ -433,6 +439,11 @@ func (r *NodeRepository) deleteNodes(ctx context.Context, kbID string, ids []str
 				})
 			}
 			if err := EnqueueRagJobsTx(tx, delReqs); err != nil {
+				return err
+			}
+		}
+		if markGitHubSyncPendingPublish {
+			if err := markGitHubSyncPendingPublishTx(tx, kbID); err != nil {
 				return err
 			}
 		}
@@ -1448,34 +1459,41 @@ func createNodeReleasesTx(tx *gorm.DB, kbID, userId string, nodeIDs []string, en
 	return releaseIDs, nil
 }
 
-// CommitNodeReleaseUpsertParams 封装向量写入落库事务所需参数（F5）。
+// ErrDatasetSwitched 表示普通向量落库期间 KB 的活跃 dataset_id 已被切换，需要按最新 dataset 重试（R2-F3 + G2）。
+var ErrDatasetSwitched = errors.New("kb dataset switched during upsert")
+
+// CommitNodeReleaseUpsertParams 封装向量写入落库事务所需参数（F5 / R2-F2 / R2-F3）。
 type CommitNodeReleaseUpsertParams struct {
-	KBID            string
-	NodeID          string
-	NodeReleaseID   string
-	DocID           string
-	TargetDatasetID string
-	DedupeKey       string
-	RequestID       string
-	Lease           domain.RagJobLease
-	WriteChunksTx   func(tx *gorm.DB) error
-	DeleteOldTx     func(tx *gorm.DB, datasetID string, oldDocIDs []string) error
+	KBID             string
+	NodeID           string
+	NodeReleaseID    string
+	DocID            string
+	TargetDatasetID  string
+	OldDatasetID     string
+	IsRebuildStaging bool
+	DedupeKey        string
+	RequestID        string
+	Lease            domain.RagJobLease
+	WriteChunksTx    func(tx *gorm.DB, latestGroupIDs []int) error
+	DeleteOldTx      func(tx *gorm.DB, datasetID string, oldDocIDs []string) error
 }
 
 // CommitNodeReleaseUpsertTx 在单个短事务内：
 // 1) 校验 rag_jobs 租约仍归属当前 worker+attempt（失租立即放弃写库）；
-// 2) 校验 nodeReleaseID 仍为该节点最新版本（被新版覆盖时放弃写库，防旧慢任务回写污染新版）；
-// 3) 若写入活跃 dataset 则校验未切换，原子落盘新向量、更新 doc_id/幂等状态、清理旧版本向量并置 rag_info=Succeeded。
+// 2) 锁 node 行并校验 nodeReleaseID 仍为该节点最新版本（被新版覆盖时放弃写库）；
+// 3) 事务锁内重读节点最新 answerable 访问组，避免在建索引回写旧权限覆盖刚刚收紧的 ACL（R2-F2）；
+// 4) 核对 KB 当前 dataset_id：若普通写入遇到切库返回 ErrDatasetSwitched 触发按新库重试（R2-F3 + G2）；
+// 5) 原子落盘新向量、更新 doc_id/幂等状态、清理旧版本向量并置 rag_info=Succeeded。
 func (r *NodeRepository) CommitNodeReleaseUpsertTx(ctx context.Context, p CommitNodeReleaseUpsertParams) (superseded bool, err error) {
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := AssertLeaseTx(tx, p.Lease); err != nil {
 			return err
 		}
 
-		// 锁 node 行串行化同节点的版本状态与向量切换
+		// 锁 node 行串行化同节点的版本状态、最新权限与向量切换
 		var node domain.Node
 		if err := tx.Model(&domain.Node{}).
-			Select("id").
+			Select("id, permissions").
 			Where("id = ? AND kb_id = ?", p.NodeID, p.KBID).
 			Clauses(clause.Locking{Strength: "UPDATE"}).
 			First(&node).Error; err != nil {
@@ -1507,8 +1525,24 @@ func (r *NodeRepository) CommitNodeReleaseUpsertTx(ctx context.Context, p Commit
 			return err
 		}
 
+		if p.IsRebuildStaging {
+			if p.OldDatasetID != "" && kb.DatasetID != p.OldDatasetID && kb.DatasetID != p.TargetDatasetID {
+				// 旧代次重建任务已落后于新切库代次，安全跳过避免污染。
+				superseded = true
+				return nil
+			}
+		} else if kb.DatasetID != p.TargetDatasetID {
+			// 普通发布写入期间发生零真空切库，回滚并按最新 dataset_id 重试（R2-F3 + G2）。
+			return ErrDatasetSwitched
+		}
+
+		latestGroupIDs, err := getNodeAuthGroupIdsByNodeIdTx(tx, &node, consts.NodePermNameAnswerable)
+		if err != nil {
+			return fmt.Errorf("reload node answerable group ids failed: %w", err)
+		}
+
 		if p.WriteChunksTx != nil {
-			if err := p.WriteChunksTx(tx); err != nil {
+			if err := p.WriteChunksTx(tx, latestGroupIDs); err != nil {
 				return err
 			}
 		}
@@ -1595,6 +1629,37 @@ func (r *NodeRepository) CommitNodeReleaseUpsertTx(ctx context.Context, p Commit
 		return nil
 	})
 	return superseded, err
+}
+
+// MarkNodeRagStatusIfLatestAndLeased 仅当当前作业仍持有租约且 nodeReleaseID 仍为节点最新版本时
+// 才写回 nodes.rag_info，防止失租或过期 worker 用 Running/Failed 污染新版节点状态（R2-F8）。
+func (r *NodeRepository) MarkNodeRagStatusIfLatestAndLeased(
+	ctx context.Context,
+	kbID, nodeID, nodeReleaseID string,
+	info domain.RagInfo,
+) error {
+	lease, _ := domain.RagJobLeaseFromContext(ctx)
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := AssertLeaseTx(tx, lease); err != nil {
+			return err
+		}
+		if nodeReleaseID != "" {
+			var latestID string
+			if err := tx.Model(&domain.NodeRelease{}).
+				Where("node_id = ?", nodeID).
+				Order("updated_at DESC, id DESC").
+				Limit(1).
+				Pluck("id", &latestID).Error; err != nil {
+				return err
+			}
+			if latestID != "" && latestID != nodeReleaseID {
+				return nil
+			}
+		}
+		return tx.Model(&domain.Node{}).
+			Where("id = ? AND kb_id = ?", nodeID, kbID).
+			Update("rag_info", info).Error
+	})
 }
 
 // CleanupOldNodeDocIDs 在同一事务内锁定旧版本 release、执行向量清理回调 deleteFn，
@@ -2211,7 +2276,7 @@ func (r *NodeRepository) MergeNodeTranslations(
 	return r.MergeNodeTranslationsWithContentKey(ctx, kbID, nodeID, userID, newTranslations, overwrite, "", "")
 }
 
-// MergeNodeTranslationsWithContentKey 在 MergeNodeTranslations 基础上可选校验源内容版本与记录幂等键（F11）。
+// MergeNodeTranslationsWithContentKey 在 MergeNodeTranslations 基础上可选校验源内容版本、租约与记录幂等键（F11 / R2-F8）。
 // 若 expectedSourceKey 非空且当前原文已变更，则返回 ErrStaleTranslationSource 拒绝覆写。
 func (r *NodeRepository) MergeNodeTranslationsWithContentKey(
 	ctx context.Context,
@@ -2224,79 +2289,98 @@ func (r *NodeRepository) MergeNodeTranslationsWithContentKey(
 	var mergedMeta domain.NodeMeta
 	var finalStatus domain.NodeStatus
 	var appliedLanguages []string
+	lease, _ := domain.RagJobLeaseFromContext(ctx)
 
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var current domain.Node
-		if err := tx.Model(&domain.Node{}).
-			Where("id = ? AND kb_id = ?", nodeID, kbID).
-			Clauses(clause.Locking{Strength: "UPDATE"}).
-			First(&current).Error; err != nil {
+		if err := AssertLeaseTx(tx, lease); err != nil {
 			return err
 		}
-
-		if expectedSourceKey != "" && NodeSourceContentKey(current.Name, current.Content, current.Meta.Summary) != expectedSourceKey {
-			return ErrStaleTranslationSource
-		}
-
-		normalized := make(map[string]domain.NodeTranslationContent, len(current.Meta.Translations)+len(newTranslations))
-		for lang, tr := range current.Meta.Translations {
-			code := utils.NormalizeLanguageCode(lang)
-			if code == "" {
-				continue
-			}
-			normalized[code] = tr
-		}
-
-		appliedLanguages = make([]string, 0, len(newTranslations))
-		for lang, tr := range newTranslations {
-			code := utils.NormalizeLanguageCode(lang)
-			if code == "" {
-				continue
-			}
-			if !overwrite {
-				if existing, ok := normalized[code]; ok &&
-					(strings.TrimSpace(existing.Name) != "" || strings.TrimSpace(existing.Content) != "" || strings.TrimSpace(existing.Summary) != "") {
-					continue
-				}
-			}
-			normalized[code] = tr
-			appliedLanguages = append(appliedLanguages, code)
-		}
-
-		mergedMeta = current.Meta
-		mergedMeta.Translations = normalized
-		if translateContentKey != "" {
-			mergedMeta.LastTranslateContentKey = translateContentKey
-		}
-		finalStatus = current.Status
-
-		if len(appliedLanguages) == 0 && (translateContentKey == "" || current.Meta.LastTranslateContentKey == translateContentKey) {
-			return nil
-		}
-
-		updateMap := map[string]any{
-			"meta":      mergedMeta,
-			"editor_id": userID,
-		}
-		if len(appliedLanguages) > 0 && current.Status != domain.NodeStatusUnreleased {
-			updateMap["status"] = domain.NodeStatusDraft
-			updateMap["edit_time"] = time.Now()
-			finalStatus = domain.NodeStatusDraft
-		}
-
-		result := tx.Model(&domain.Node{}).
-			Where("id = ? AND kb_id = ?", nodeID, kbID).
-			Updates(updateMap)
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return gorm.ErrRecordNotFound
-		}
-		return nil
+		var mergeErr error
+		mergedMeta, finalStatus, appliedLanguages, mergeErr = mergeNodeTranslationsTx(
+			tx, kbID, nodeID, userID, newTranslations, overwrite, translateContentKey, expectedSourceKey,
+		)
+		return mergeErr
 	})
 	if err != nil {
 		return domain.NodeMeta{}, 0, nil, err
+	}
+	return mergedMeta, finalStatus, appliedLanguages, nil
+}
+
+func mergeNodeTranslationsTx(
+	tx *gorm.DB,
+	kbID, nodeID, userID string,
+	newTranslations map[string]domain.NodeTranslationContent,
+	overwrite bool,
+	translateContentKey string,
+	expectedSourceKey string,
+) (domain.NodeMeta, domain.NodeStatus, []string, error) {
+	var current domain.Node
+	if err := tx.Model(&domain.Node{}).
+		Where("id = ? AND kb_id = ?", nodeID, kbID).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		First(&current).Error; err != nil {
+		return domain.NodeMeta{}, 0, nil, err
+	}
+
+	if expectedSourceKey != "" && NodeSourceContentKey(current.Name, current.Content, current.Meta.Summary) != expectedSourceKey {
+		return domain.NodeMeta{}, 0, nil, ErrStaleTranslationSource
+	}
+
+	normalized := make(map[string]domain.NodeTranslationContent, len(current.Meta.Translations)+len(newTranslations))
+	for lang, tr := range current.Meta.Translations {
+		code := utils.NormalizeLanguageCode(lang)
+		if code == "" {
+			continue
+		}
+		normalized[code] = tr
+	}
+
+	appliedLanguages := make([]string, 0, len(newTranslations))
+	for lang, tr := range newTranslations {
+		code := utils.NormalizeLanguageCode(lang)
+		if code == "" {
+			continue
+		}
+		if !overwrite {
+			if existing, ok := normalized[code]; ok &&
+				(strings.TrimSpace(existing.Name) != "" || strings.TrimSpace(existing.Content) != "" || strings.TrimSpace(existing.Summary) != "") {
+				continue
+			}
+		}
+		normalized[code] = tr
+		appliedLanguages = append(appliedLanguages, code)
+	}
+
+	mergedMeta := current.Meta
+	mergedMeta.Translations = normalized
+	if translateContentKey != "" {
+		mergedMeta.LastTranslateContentKey = translateContentKey
+	}
+	finalStatus := current.Status
+
+	if len(appliedLanguages) == 0 && (translateContentKey == "" || current.Meta.LastTranslateContentKey == translateContentKey) {
+		return mergedMeta, finalStatus, appliedLanguages, nil
+	}
+
+	updateMap := map[string]any{
+		"meta":      mergedMeta,
+		"editor_id": userID,
+	}
+	if len(appliedLanguages) > 0 && current.Status != domain.NodeStatusUnreleased {
+		updateMap["status"] = domain.NodeStatusDraft
+		updateMap["edit_time"] = time.Now()
+		finalStatus = domain.NodeStatusDraft
+	}
+
+	result := tx.Model(&domain.Node{}).
+		Where("id = ? AND kb_id = ?", nodeID, kbID).
+		Updates(updateMap)
+	if result.Error != nil {
+		return domain.NodeMeta{}, 0, nil, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return domain.NodeMeta{}, 0, nil, gorm.ErrRecordNotFound
 	}
 	return mergedMeta, finalStatus, appliedLanguages, nil
 }

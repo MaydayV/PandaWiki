@@ -72,6 +72,9 @@ func ensureUpgradedColumns(db *gorm.DB) error {
 	if err := ensureRagChunksHybridAndLang(db); err != nil {
 		return err
 	}
+	if err := ensureRagChunksACLBackfill(db); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -147,6 +150,51 @@ SELECT EXISTS (
 		if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_rag_chunks_content_trgm ON rag_chunks USING gin (content gin_trgm_ops)`).Error; err != nil {
 			fmt.Fprintf(os.Stderr, "warning: failed to create idx_rag_chunks_content_trgm: %v\n", err)
 		}
+	}
+	return nil
+}
+
+// ensureRagChunksACLBackfill 为存量库幂等回填关闭问答（closed）及未分配访问组的受限（partial）节点分片权限：
+// 旧版本将这些文档的 rag_chunks.group_ids 存为空数组 '{}'（与公开文档混同），升级后须回填为哨兵 '{-1}'，
+// 公开文档保持 '{}' 不变（R2-F1 + G1）。
+func ensureRagChunksACLBackfill(db *gorm.DB) error {
+	var ready bool
+	if err := db.Raw(`
+SELECT (
+	EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'rag_chunks')
+	AND EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'node_releases')
+	AND EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'nodes')
+	AND EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'node_auth_groups')
+)`).Scan(&ready).Error; err != nil {
+		return fmt.Errorf("check rag_chunks acl backfill tables failed: %w", err)
+	}
+	if !ready {
+		return nil
+	}
+
+	if err := db.Exec(`
+UPDATE rag_chunks AS rc
+SET group_ids = ARRAY[-1]::int[]
+WHERE rc.group_ids = '{}'::int[]
+  AND EXISTS (
+	SELECT 1
+	FROM node_releases nr
+	JOIN nodes n ON n.id = nr.node_id
+	WHERE nr.doc_id = rc.doc_id
+	  AND (
+		n.permissions->>'answerable' = 'closed'
+		OR (
+			n.permissions->>'answerable' = 'partial'
+			AND NOT EXISTS (
+				SELECT 1
+				FROM node_auth_groups nag
+				WHERE nag.node_id = n.id
+				  AND nag.perm = 'answerable'
+			)
+		)
+	  )
+  )`).Error; err != nil {
+		return fmt.Errorf("backfill closed/empty-partial rag_chunks group_ids failed: %w", err)
 	}
 	return nil
 }

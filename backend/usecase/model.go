@@ -41,9 +41,11 @@ type embeddingIdentity struct {
 type embeddingRebuild struct {
 	RequestID      string             `json:"request_id"`
 	DatasetsReady  bool               `json:"datasets_ready"`
+	Enqueued       bool               `json:"enqueued,omitempty"`
 	Target         *embeddingIdentity `json:"target,omitempty"`
 	TargetDatasets map[string]string  `json:"target_datasets,omitempty"` // kbID -> staging newDatasetID (F6)
 	OldDatasets    map[string]string  `json:"old_datasets,omitempty"`    // kbID -> previous activeDatasetID (F6)
+	CompletedKBs   map[string]bool    `json:"completed_kbs,omitempty"`   // kbID -> switched (R2-F6)
 }
 
 type modelRepoStore interface {
@@ -181,6 +183,8 @@ func (u *ModelUsecase) publishEmbeddingRebuild(ctx context.Context, job *embeddi
 				KBID:          nodeRelease.KBID,
 				NodeReleaseID: nodeRelease.ID,
 				DatasetID:     job.TargetDatasets[nodeRelease.KBID],
+				OldDatasetID:  job.OldDatasets[nodeRelease.KBID],
+				RebuildScope:  "embedding",
 				Action:        "upsert",
 				// 切换 embedding 模型后全量重建，必须绕过内容级幂等检查。
 				Force:     true,
@@ -202,6 +206,7 @@ func (u *ModelUsecase) publishEmbeddingRebuild(ctx context.Context, job *embeddi
 				KBID:         kbID,
 				DatasetID:    newDatasetID,
 				OldDatasetID: job.OldDatasets[kbID],
+				RebuildScope: "embedding",
 				Action:       "switch_dataset",
 				RequestID:    job.RequestID,
 			},
@@ -277,7 +282,7 @@ func (u *ModelUsecase) Update(ctx context.Context, req *domain.UpdateModelReq) e
 	return u.ragStore.UpsertModel(ctx, model)
 }
 
-// RecoverPendingRebuild 在进程冷启动时恢复持久化模型配置并续跑未完成的 embedding 重建（F7）。
+// RecoverPendingRebuild 在进程冷启动时恢复持久化模型配置（保留自定义 ChatModel）并续跑未完成的 embedding 重建（F7 / R2-F19）。
 func (u *ModelUsecase) RecoverPendingRebuild(ctx context.Context) error {
 	u.configMu.Lock()
 	defer u.configMu.Unlock()
@@ -292,10 +297,72 @@ func (u *ModelUsecase) RecoverPendingRebuild(ctx context.Context) error {
 	if setting.Mode == "" {
 		return nil
 	}
-	if err := u.updateRAGModelsByMode(ctx, string(setting.Mode), setting.AutoModeAPIKey, setting.AutoModeProvider, setting.AutoModeAPIBaseURL); err != nil {
+	if err := u.updateRAGModelsByMode(ctx, string(setting.Mode), setting.AutoModeAPIKey, setting.AutoModeProvider, setting.AutoModeAPIBaseURL, setting.ChatModel); err != nil {
 		return err
 	}
 	return nil
+}
+
+// ValidateEmbeddingRebuildGeneration 校验 switch_dataset 是否仍属于当前活跃的重建代次（R2-F6）。
+func (u *ModelUsecase) ValidateEmbeddingRebuildGeneration(ctx context.Context, requestID, kbID, datasetID string) (bool, error) {
+	u.configMu.Lock()
+	defer u.configMu.Unlock()
+
+	setting, err := u.loadModelSetting(ctx)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if setting.Rebuild == nil || setting.Rebuild.RequestID != requestID {
+		return false, nil
+	}
+	expectedDS, ok := setting.Rebuild.TargetDatasets[kbID]
+	if !ok || expectedDS != datasetID {
+		return false, nil
+	}
+	return true, nil
+}
+
+// CompleteEmbeddingRebuildForKB 在某个 KB 的 switch_dataset 真正提交成功后记录完成进度；
+// 仅当本次重建全部目标 KB 均完成切换后，才将 ActiveEmbedding 推进为新目标并清除 Rebuild 标记（R2-F6）。
+func (u *ModelUsecase) CompleteEmbeddingRebuildForKB(ctx context.Context, requestID, kbID string) error {
+	u.configMu.Lock()
+	defer u.configMu.Unlock()
+
+	setting, err := u.loadModelSetting(ctx)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if setting.Rebuild == nil || setting.Rebuild.RequestID != requestID {
+		return nil
+	}
+	if setting.Rebuild.CompletedKBs == nil {
+		setting.Rebuild.CompletedKBs = make(map[string]bool, len(setting.Rebuild.TargetDatasets))
+	}
+	setting.Rebuild.CompletedKBs[kbID] = true
+
+	allDone := true
+	for targetKB, dsID := range setting.Rebuild.TargetDatasets {
+		if dsID == "" {
+			continue
+		}
+		if !setting.Rebuild.CompletedKBs[targetKB] {
+			allDone = false
+			break
+		}
+	}
+	if allDone {
+		if setting.Rebuild.Target != nil {
+			setting.ActiveEmbedding = setting.Rebuild.Target
+		}
+		setting.Rebuild = nil
+	}
+	return u.saveModelSetting(ctx, setting)
 }
 
 // 自动模式下编辑手动 embedding 仅保存配置，应用手动模式时再同步。
@@ -432,12 +499,28 @@ func (u *ModelUsecase) syncEmbeddingModel(ctx context.Context, model *domain.Mod
 			return err
 		}
 	}
-	// 重试复用同一请求 ID，已完成的文档由消费者按请求去重；全部完成后由 switch_dataset 原子切换。
+	if job.Enqueued {
+		// 全部 upsert + switch_dataset 已在 rag_jobs 队列中等待后台 worker 切换，重启恢复不重复入队。
+		return nil
+	}
+	// 重试复用同一请求 ID，已完成的文档由消费者按请求去重；全部完成后由 switch_dataset 原子切换并推进 ActiveEmbedding（R2-F6）。
 	if err := u.publishEmbeddingRebuild(ctx, job); err != nil {
 		return fmt.Errorf("publish embedding rebuild: %w", err)
 	}
-	setting.Rebuild = nil
-	setting.ActiveEmbedding = embeddingIdentityFromModel(model)
+	// 若全站尚无任何 KB 需要切换，可直接完成推进；否则保留 Rebuild 状态直到所有 KB switch_dataset 真正成功（R2-F6）。
+	hasTargetKB := false
+	for _, dsID := range job.TargetDatasets {
+		if dsID != "" {
+			hasTargetKB = true
+			break
+		}
+	}
+	if !hasTargetKB {
+		setting.Rebuild = nil
+		setting.ActiveEmbedding = embeddingIdentityFromModel(model)
+		return u.saveModelSetting(ctx, setting)
+	}
+	job.Enqueued = true
 	return u.saveModelSetting(ctx, setting)
 }
 
@@ -484,6 +567,14 @@ func (u *ModelUsecase) SwitchMode(ctx context.Context, req *domain.SwitchModeReq
 	u.configMu.Lock()
 	defer u.configMu.Unlock()
 
+	existingSetting, err := u.loadModelSetting(ctx)
+	if err != nil {
+		return err
+	}
+
+	var candidateEmbedding *domain.Model
+	var manualModelsToActivate []*domain.Model
+
 	switch consts.ModelSettingMode(req.Mode) {
 	case consts.ModelSettingModeAuto:
 		if req.AutoModeAPIKey == "" {
@@ -508,6 +599,14 @@ func (u *ModelUsecase) SwitchMode(ctx context.Context, req *domain.SwitchModeReq
 		if check.Error != "" {
 			return fmt.Errorf("百智云模型 API Key 检查失败: %s", check.Error)
 		}
+		candidateEmbedding = &domain.Model{
+			Model:    consts.GetAutoModeDefaultModel(string(domain.ModelTypeEmbedding)),
+			Type:     domain.ModelTypeEmbedding,
+			IsActive: true,
+			BaseURL:  baseURL,
+			APIKey:   req.AutoModeAPIKey,
+			Provider: provider,
+		}
 	case consts.ModelSettingModeManual:
 		needModelTypes := []domain.ModelType{
 			domain.ModelTypeChat,
@@ -520,17 +619,46 @@ func (u *ModelUsecase) SwitchMode(ctx context.Context, req *domain.SwitchModeReq
 			if err != nil {
 				return fmt.Errorf("需要配置 %s 模型", modelType)
 			}
-
+			if modelType == domain.ModelTypeEmbedding {
+				candidateEmbedding = model
+			}
 			if !model.IsActive {
-				if err := u.modelRepo.Updates(ctx, model.ID, map[string]any{
-					"is_active": true,
-				}); err != nil {
-					return err
-				}
+				manualModelsToActivate = append(manualModelsToActivate, model)
 			}
 		}
 	default:
 		return fmt.Errorf("invalid req mode: %s", req.Mode)
+	}
+
+	// R2-F5：在持久化 model_mode 或修改任何模型激活状态之前，先完成目标 embedding 维度预校验，
+	// 防止校验失败后脏模式配置已经落库。
+	if candidateEmbedding != nil {
+		var oldEmb *domain.Model
+		if existingSetting.ActiveEmbedding != nil {
+			oldEmb = existingSetting.ActiveEmbedding.toModel()
+		} else {
+			oldEmb, err = u.ragStore.GetDefaultEmbeddingModel(ctx)
+			if err != nil {
+				return fmt.Errorf("get current embedding model: %w", err)
+			}
+		}
+		needsDimCheck := oldEmb == nil ||
+			embeddingModelChanged(oldEmb, candidateEmbedding) ||
+			(existingSetting.Rebuild != nil && existingSetting.Rebuild.Target != nil &&
+				embeddingModelChanged(existingSetting.Rebuild.Target.toModel(), candidateEmbedding))
+		if needsDimCheck {
+			if err := u.validateEmbeddingDimension(ctx, candidateEmbedding); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, model := range manualModelsToActivate {
+		if err := u.modelRepo.Updates(ctx, model.ID, map[string]any{
+			"is_active": true,
+		}); err != nil {
+			return err
+		}
 	}
 
 	modelModeSetting, err := u.updateModeSettingConfig(
@@ -551,6 +679,7 @@ func (u *ModelUsecase) SwitchMode(ctx context.Context, req *domain.SwitchModeReq
 		modelModeSetting.AutoModeAPIKey,
 		modelModeSetting.AutoModeProvider,
 		modelModeSetting.AutoModeAPIBaseURL,
+		modelModeSetting.ChatModel,
 	); err != nil {
 		return err
 	}
@@ -630,12 +759,13 @@ func (u *ModelUsecase) loadModelSetting(ctx context.Context) (*storedModelSettin
 	return &config, nil
 }
 
-// updateRAGModelsByMode 根据模式更新 RAG 模型
+// updateRAGModelsByMode 根据模式更新 RAG 模型（保留用户自定义 ChatModel，避免冷启动覆盖，R2-F19）。
 func (u *ModelUsecase) updateRAGModelsByMode(
 	ctx context.Context,
 	mode, autoModeAPIKey string,
 	autoModeProvider domain.ModelProvider,
 	autoModeAPIBaseURL string,
+	customChatModel string,
 ) error {
 	// 先同步其他模型，避免其他模型失败时已经开始重建。
 	ragModelTypes := []domain.ModelType{
@@ -662,6 +792,9 @@ func (u *ModelUsecase) updateRAGModelsByMode(
 			model = m
 		} else {
 			modelName := consts.GetAutoModeDefaultModel(string(modelType))
+			if modelType == domain.ModelTypeChat && strings.TrimSpace(customChatModel) != "" {
+				modelName = strings.TrimSpace(customChatModel)
+			}
 			provider, baseURL := resolveAutoModeEndpoint(autoModeProvider, autoModeAPIBaseURL)
 			model = &domain.Model{
 				Model:    modelName,

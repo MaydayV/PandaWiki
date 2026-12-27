@@ -105,20 +105,10 @@ func (u *GitHubSyncUsecase) SaveConfig(ctx context.Context, kbID string, req *do
 	}
 	req.AutoTranslateLanguages = utils.UniqueLanguages(req.AutoTranslateLanguages)
 
-	// 读取已有配置：保留历史同步状态与已有 token（前端不回传明文 token）
+	// 先读取已有配置用于解密已有 token 并做仓/分支外网连通性校验（严禁在 DB 锁内执行网络请求）
 	existing, err := u.repo.GetSetting(ctx, kbID)
 	if err != nil {
 		return err
-	}
-	if existing != nil {
-		req.LastSyncAt = existing.LastSyncAt
-		req.LastSyncResult = existing.LastSyncResult
-		req.LastCommitSHA = existing.LastCommitSHA
-		req.LastSyncHasPendingWork = existing.LastSyncHasPendingWork
-		req.LastSyncHasPendingPublish = existing.LastSyncHasPendingPublish
-		req.ConfigVersion = existing.ConfigVersion + 1
-	} else {
-		req.ConfigVersion = 1
 	}
 
 	rawToken := strings.TrimSpace(req.Token)
@@ -128,15 +118,6 @@ func (u *GitHubSyncUsecase) SaveConfig(ctx context.Context, kbID string, req *do
 	}
 
 	repoChanged := existing == nil || existing.Repo != req.Repo || existing.Branch != req.Branch
-	syncBehaviorChanged := repoChanged ||
-		existing.DeleteOrphans != req.DeleteOrphans ||
-		existing.AutoPublish != req.AutoPublish ||
-		!slices.Equal(utils.UniqueLanguages(existing.AutoTranslateLanguages), req.AutoTranslateLanguages)
-	if syncBehaviorChanged {
-		// 仓库/分支/自动发布/自动翻译等策略变化时清除 HEAD 快照，确保下次同步完整对账。
-		req.LastCommitSHA = ""
-		req.LastSyncHasPendingWork = true
-	}
 	if req.Enabled || rawToken != "" || repoChanged {
 		client := githubsync.NewClient(plainToken)
 		if err := client.VerifyRepoAndBranch(ctx, req.Repo, req.Branch); err != nil {
@@ -144,11 +125,37 @@ func (u *GitHubSyncUsecase) SaveConfig(ctx context.Context, kbID string, req *do
 		}
 	}
 
-	req.HasToken = false
-	// token 加密落库（未配置 ENCRYPTION_KEY 时透传明文，兼容既有行为）
-	req.Token = utils.EncryptSecret(plainToken)
+	// R2-F13：在 FOR UPDATE 锁行事务内基于最新持久化配置原子合并运行态字段并严格自增 ConfigVersion，
+	// 杜绝并发保存共享同一 ConfigVersion 绕过同步写回保护。
+	return u.repo.SaveSettingAtomic(ctx, kbID, func(latest *domain.GitHubSyncSetting) (*domain.GitHubSyncSetting, error) {
+		next := *req
+		next.HasToken = false
+		tokenToStore := plainToken
+		if rawToken == "" && latest != nil {
+			tokenToStore = utils.DecryptSecret(latest.Token)
+		}
+		next.Token = utils.EncryptSecret(tokenToStore)
 
-	return u.repo.SaveSetting(ctx, kbID, req)
+		if latest != nil {
+			next.LastSyncAt = latest.LastSyncAt
+			next.LastSyncResult = latest.LastSyncResult
+			next.LastCommitSHA = latest.LastCommitSHA
+			next.LastSyncHasPendingWork = latest.LastSyncHasPendingWork
+			next.LastSyncHasPendingPublish = latest.LastSyncHasPendingPublish
+		}
+
+		latestRepoChanged := latest == nil || latest.Repo != next.Repo || latest.Branch != next.Branch
+		behaviorChanged := latestRepoChanged ||
+			latest.DeleteOrphans != next.DeleteOrphans ||
+			latest.AutoPublish != next.AutoPublish ||
+			!slices.Equal(utils.UniqueLanguages(latest.AutoTranslateLanguages), next.AutoTranslateLanguages)
+		if behaviorChanged {
+			// 仓库/分支/自动发布/自动翻译等策略变化时清除 HEAD 快照，确保下次同步完整对账。
+			next.LastCommitSHA = ""
+			next.LastSyncHasPendingWork = true
+		}
+		return &next, nil
+	})
 }
 
 // TriggerSync 手动触发一次同步（同步执行，完成后返回结果）
@@ -302,7 +309,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	}
 
 	changedNodeIDs := make([]string, 0)
-	translateTargets := make(map[string]string) // nodeID -> optional sourceContentKey
+	translateTargets := make(map[string]githubSyncTranslateTask) // nodeID -> 缺失语种 / 真实源版本 key / overwrite 标志
 	targetLangs := utils.UniqueLanguages(cfg.AutoTranslateLanguages)
 
 	// getOrCreateFolders 按目录链取/建文件夹节点，返回最深一级的 parent 节点 id
@@ -359,9 +366,14 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 				if decision.needsPublish && existing.ID != "" {
 					changedNodeIDs = append(changedNodeIDs, existing.ID)
 				}
-				if decision.needsTranslate && existing.ID != "" {
+				if len(decision.missingTranslateLangs) > 0 && existing.ID != "" {
 					if _, exists := translateTargets[existing.ID]; !exists {
-						translateTargets[existing.ID] = ""
+						sourceKey := ""
+						if curNode, loadErr := u.nodeRepo.GetNodeByID(syncCtx, existing.ID); loadErr == nil && curNode != nil {
+							sourceKey = pgrepo.NodeSourceContentKey(curNode.Name, curNode.Content, curNode.Meta.Summary)
+						}
+						// R2-F10：补译场景仅投递缺失语种且 overwrite=false，保护已有人工译文。
+						translateTargets[existing.ID] = buildSyncedTranslateTask(decision.missingTranslateLangs, sourceKey, false)
 					}
 				}
 				continue
@@ -402,7 +414,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 			u.logger.Error("sync md file failed", log.String("path", slot.mdPath), log.Error(slot.err))
 			continue
 		}
-		nodeID, changed, err := u.persistPreparedSyncDoc(syncCtx, cfg, slot.doc, len(targetLangs) > 0, getOrCreateNav, getOrCreateFolders, syncedByPath, result)
+		nodeID, actualSummary, changed, err := u.persistPreparedSyncDoc(syncCtx, cfg, slot.doc, len(targetLangs) > 0, getOrCreateNav, getOrCreateFolders, syncedByPath, result)
 		if err != nil {
 			result.Failed++
 			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", slot.mdPath, err))
@@ -411,11 +423,15 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		}
 		if changed && nodeID != "" {
 			changedNodeIDs = append(changedNodeIDs, nodeID)
-			translateTargets[nodeID] = pgrepo.NodeSourceContentKey(slot.doc.title, slot.doc.content, "")
+			if len(targetLangs) > 0 {
+				// R2-F9 + G3：使用节点真实落库后的 meta.summary 计算 SourceContentKey，避免已有 AI 摘要文档被误判 stale 而漏译。
+				sourceKey := pgrepo.NodeSourceContentKey(slot.doc.title, slot.doc.content, actualSummary)
+				translateTargets[nodeID] = buildSyncedTranslateTask(targetLangs, sourceKey, true)
+			}
 		}
 	}
 
-	// 5. 孤儿删除（git 为唯一真源，且开关开启时）：删除与 PG rag_jobs 清理同事务落盘
+	// 5. 孤儿删除（git 为唯一真源，且开关开启时）：删除、PG rag_jobs 清理与待发布标记同事务落盘（R2-F12 + R2-F20）
 	if cfg.DeleteOrphans {
 		for p, n := range syncedByPath {
 			if err := syncCtx.Err(); err != nil {
@@ -428,7 +444,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 			if _, ok := currentPaths[p]; ok {
 				continue
 			}
-			if _, err := u.nodeRepo.DeleteAndEnqueueRagDelete(syncCtx, cfg.KBID, []string{n.ID}); err != nil {
+			if _, err := u.nodeRepo.DeleteGitHubOrphanAndMarkPendingPublish(syncCtx, cfg.KBID, []string{n.ID}); err != nil {
 				result.Failed++
 				result.Errors = append(result.Errors, fmt.Sprintf("delete %s: %v", p, err))
 				continue
@@ -461,7 +477,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		}
 	}
 
-	// 7. 自动增量 AI 翻译：将变更文档及缺失目标语种的既有文档入队（携带源版本 key，F10/F11）
+	// 7. 自动增量 AI 翻译：将变更文档及缺失目标语种的既有文档入队（携带真实源版本 key 与 overwrite 标志，F10/F11/R2-F9/R2-F10）
 	translateEnqueueFailed := false
 	if len(targetLangs) > 0 && len(translateTargets) > 0 {
 		docIDs := make([]string, 0, len(translateTargets))
@@ -471,13 +487,15 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		sort.Strings(docIDs)
 		translateReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(docIDs))
 		for _, nodeID := range docIDs {
+			task := translateTargets[nodeID]
 			translateReqs = append(translateReqs, &domain.NodeReleaseVectorRequest{
 				KBID:             cfg.KBID,
 				NodeID:           nodeID,
 				Action:           "translate",
-				TargetLanguages:  targetLangs,
+				TargetLanguages:  task.langs,
 				AutoPublish:      cfg.AutoPublish,
-				SourceContentKey: translateTargets[nodeID],
+				Overwrite:        task.overwrite,
+				SourceContentKey: task.sourceKey,
 			})
 		}
 		if err := u.ragRepo.AsyncUpdateNodeReleaseVector(syncCtx, translateReqs); err != nil {
@@ -488,7 +506,9 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	}
 
 	result.Duration = time.Since(start).Round(time.Millisecond).String()
-	hasPendingWork := result.Failed > 0 || publishFailed || translateEnqueueFailed
+	// R2-F12：若本轮仍有异步翻译在途，暂不推进 HEAD 并保持 pending，待下轮对账确认全部译文与发布完成后再推进 HEAD。
+	pendingTranslate := len(targetLangs) > 0 && len(translateTargets) > 0
+	hasPendingWork := result.Failed > 0 || publishFailed || translateEnqueueFailed || pendingTranslate
 	committedSHA := ""
 	if !hasPendingWork {
 		committedSHA = headSHA
@@ -533,10 +553,24 @@ func (c *syncImageCache) Set(key, val string) {
 	c.mu.Unlock()
 }
 
+type githubSyncTranslateTask struct {
+	langs     []string
+	sourceKey string
+	overwrite bool
+}
+
+func buildSyncedTranslateTask(langs []string, sourceKey string, overwrite bool) githubSyncTranslateTask {
+	return githubSyncTranslateTask{
+		langs:     utils.UniqueLanguages(langs),
+		sourceKey: sourceKey,
+		overwrite: overwrite,
+	}
+}
+
 type syncedFileSkipDecision struct {
-	skipFetch      bool
-	needsPublish   bool
-	needsTranslate bool
+	skipFetch             bool
+	needsPublish          bool
+	missingTranslateLangs []string
 }
 
 // evaluateSyncedFileSkip 判断已同步文件是否可以跳过拉取（F10/F11）：
@@ -595,8 +629,7 @@ func evaluateSyncedFileSkip(
 			}
 			tr, ok := existingLangs[code]
 			if !ok || (strings.TrimSpace(tr.Name) == "" && strings.TrimSpace(tr.Content) == "") {
-				decision.needsTranslate = true
-				break
+				decision.missingTranslateLangs = append(decision.missingTranslateLangs, code)
 			}
 		}
 	}
@@ -707,7 +740,8 @@ func (u *GitHubSyncUsecase) prepareSyncDoc(
 	}, nil
 }
 
-// persistPreparedSyncDoc 将拉取并解析完成的文档写入数据库（栏目/目录/节点与 github_sync 映射）。
+// persistPreparedSyncDoc 将拉取并解析完成的文档写入数据库（栏目/目录/节点与 github_sync 映射），
+// 并返回落库后节点真实的 meta.summary 供计算 SourceContentKey（R2-F9 + G3）。
 func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
 	ctx context.Context,
 	cfg *domain.GitHubSyncSetting,
@@ -717,14 +751,14 @@ func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
 	getOrCreateFolders func(context.Context, string, string) (string, error),
 	syncedByPath map[string]pgrepo.GitHubSyncedNode,
 	result *domain.GitHubSyncResult,
-) (string, bool, error) {
+) (string, string, bool, error) {
 	navID, err := getOrCreateNav(prepared.navName)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	parentID, err := getOrCreateFolders(ctx, prepared.folderDir, navID)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 
 	contentType := domain.ContentTypeMD
@@ -750,7 +784,11 @@ func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
 			GitHubSync:        syncInfo,
 			ClearTranslations: clearStaleTranslations,
 		}, "github_sync"); err != nil {
-			return "", false, fmt.Errorf("update node failed: %w", err)
+			return "", "", false, fmt.Errorf("update node failed: %w", err)
+		}
+		actualSummary := existing.Summary
+		if latestNode, getErr := u.nodeRepo.GetNodeByID(ctx, existing.ID); getErr == nil && latestNode != nil {
+			actualSummary = latestNode.Meta.Summary
 		}
 		syncedByPath[prepared.mdPath] = pgrepo.GitHubSyncedNode{
 			ID:       existing.ID,
@@ -758,10 +796,11 @@ func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
 			ParentID: parentID,
 			Path:     prepared.mdPath,
 			SHA:      prepared.sha,
+			Summary:  actualSummary,
 			Type:     int(domain.NodeTypeDocument),
 		}
 		result.Updated++
-		return existing.ID, true, nil
+		return existing.ID, actualSummary, true, nil
 	}
 
 	nodeID, err := u.nodeRepo.Create(ctx, &domain.CreateNodeReq{
@@ -777,7 +816,7 @@ func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
 		GitHubSync:  syncInfo,
 	}, "github_sync")
 	if err != nil {
-		return "", false, fmt.Errorf("create node failed: %w", err)
+		return "", "", false, fmt.Errorf("create node failed: %w", err)
 	}
 	syncedByPath[prepared.mdPath] = pgrepo.GitHubSyncedNode{
 		ID:       nodeID,
@@ -788,7 +827,7 @@ func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
 		Type:     int(domain.NodeTypeDocument),
 	}
 	result.Created++
-	return nodeID, true, nil
+	return nodeID, "", true, nil
 }
 
 // recordSyncSuccess 回写成功状态（使用独立短超时上下文，不继承可能已耗尽的同步超时，并携带 ConfigVersion 防覆盖并发配置）

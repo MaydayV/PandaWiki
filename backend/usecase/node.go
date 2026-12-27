@@ -1015,13 +1015,16 @@ func (u *NodeUsecase) NodePermissionsEdit(ctx context.Context, req v1.NodePermis
 	if len(nodeReleases) > 0 {
 		nodeVectorContentRequests := make([]*domain.NodeReleaseVectorRequest, 0, len(nodeReleases))
 		for _, nodeRelease := range nodeReleases {
-			if nodeRelease.DocID == "" {
-				continue
+			docID := nodeRelease.DocID
+			if docID == "" {
+				// 确定性 doc_id == nodeRelease.ID：即使最新快照仍在建索引，仍投递权限同步消息，
+				// 配合 CommitNodeReleaseUpsertTx 事务内重读权限彻底封堵权限收紧被在建索引覆盖的窗口（R2-F2）。
+				docID = nodeRelease.ID
 			}
 			nodeVectorContentRequests = append(nodeVectorContentRequests, &domain.NodeReleaseVectorRequest{
 				KBID:   req.KbId,
 				NodeID: nodeRelease.NodeID,
-				DocID:  nodeRelease.DocID,
+				DocID:  docID,
 				Action: "update_group_ids",
 			})
 		}
@@ -1244,30 +1247,12 @@ func (u *NodeUsecase) AutoTranslateNode(ctx context.Context, req *v1.NodeAutoTra
 		translatedLanguages = append(translatedLanguages, targetLanguage)
 	}
 
+	expectedSourceKey := pg.NodeSourceContentKey(node.Name, node.Content, node.Meta.Summary)
 	latestMeta := node.Meta
-	latestStatus := node.Status
-	if len(newTranslations) > 0 {
-		// LLM 耗时期间节点 meta 可能被并发修改：在短事务中锁行重读并仅合并本轮新译文。
-		var applied []string
-		latestMeta, latestStatus, applied, err = u.nodeRepo.MergeNodeTranslations(
-			ctx,
-			req.KBID,
-			req.NodeID,
-			userID,
-			newTranslations,
-			req.Overwrite,
-		)
-		if err != nil {
-			return nil, err
-		}
-		translatedLanguages = applied
-	}
-
-	// 若译文此前已落库但上次发布失败（节点处于 Draft/Unreleased），重试时即使
-	// len(translatedLanguages)==0 也继续执行单事务原子发布（F4 + F8）。
 	published := false
-	if req.PublishToLatestRelease && (len(translatedLanguages) > 0 || latestStatus != domain.NodeStatusPublished) {
-		release := &domain.KBRelease{
+	var publishRelease *domain.KBRelease
+	if req.PublishToLatestRelease {
+		publishRelease = &domain.KBRelease{
 			ID:          uuid.New().String(),
 			KBID:        req.KBID,
 			Tag:         fmt.Sprintf("auto-translation-%s", time.Now().Format("20060102150405")),
@@ -1275,10 +1260,26 @@ func (u *NodeUsecase) AutoTranslateNode(ctx context.Context, req *v1.NodeAutoTra
 			PublisherId: userID,
 			CreatedAt:   time.Now(),
 		}
-		if _, err := u.kbRepo.PublishKBReleaseAtomic(ctx, release, []string{req.NodeID}); err != nil {
-			return nil, fmt.Errorf("create kb release failed: %w", err)
+	}
+	if len(newTranslations) > 0 || req.PublishToLatestRelease {
+		// LLM 耗时期间节点正文或 meta 可能被并发修改：
+		// 将源内容版本校验（expectedSourceKey）、译文合并与按需发布收拢进同一 PG 事务（F1 + F4 + F8 + R2-F11）。
+		var applied []string
+		latestMeta, _, applied, published, err = u.kbRepo.MergeAndPublishNodeTranslationsAtomic(
+			ctx,
+			req.KBID,
+			req.NodeID,
+			userID,
+			newTranslations,
+			req.Overwrite,
+			"",
+			expectedSourceKey,
+			publishRelease,
+		)
+		if err != nil {
+			return nil, err
 		}
-		published = true
+		translatedLanguages = applied
 	}
 
 	return &v1.NodeAutoTranslateResp{

@@ -531,13 +531,17 @@ func (r *KnowledgeBaseRepository) UpdateDatasetID(ctx context.Context, kbID, dat
 func (r *KnowledgeBaseRepository) SwitchDatasetIDIfMatch(
 	ctx context.Context,
 	kbID, expectedOldDatasetID, newDatasetID string,
+	beforeSwitchTx func(tx *gorm.DB, currentDatasetID string) (ready bool, err error),
 	deleteOldTx func(tx *gorm.DB, oldDatasetID string) error,
-) (bool, error) {
+) (switched bool, deferred bool, err error) {
 	if newDatasetID == "" || newDatasetID == expectedOldDatasetID {
-		return false, nil
+		return false, false, nil
 	}
-	switched := false
-	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	lease, _ := domain.RagJobLeaseFromContext(ctx)
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := AssertLeaseTx(tx, lease); err != nil {
+			return err
+		}
 		var kb domain.KnowledgeBase
 		if err := tx.Model(&domain.KnowledgeBase{}).
 			Where("id = ?", kbID).
@@ -547,6 +551,17 @@ func (r *KnowledgeBaseRepository) SwitchDatasetIDIfMatch(
 		}
 		if expectedOldDatasetID != "" && kb.DatasetID != expectedOldDatasetID {
 			return nil
+		}
+		if beforeSwitchTx != nil {
+			ready, err := beforeSwitchTx(tx, kb.DatasetID)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				// 允许事务正常提交（例如锁内补齐并发发布回填任务），同时不切换 dataset_id 并通知上层延迟重排。
+				deferred = true
+				return nil
+			}
 		}
 		if err := tx.Model(&domain.KnowledgeBase{}).
 			Where("id = ?", kbID).
@@ -561,7 +576,7 @@ func (r *KnowledgeBaseRepository) SwitchDatasetIDIfMatch(
 		switched = true
 		return nil
 	})
-	return switched, err
+	return switched, deferred, err
 }
 
 func (r *KnowledgeBaseRepository) UpdateKnowledgeBase(ctx context.Context, req *domain.UpdateKnowledgeBaseReq) (bool, error) {
@@ -710,13 +725,44 @@ func (r *KnowledgeBaseRepository) CreateKBRelease(ctx context.Context, release *
 	})
 }
 
+// nextMonotonicReleaseTime 保证在锁住 knowledge_bases 行后生成的 release 时间戳严格单调递增，
+// 防止并发发布因锁前采样 time.Now() 或系统时钟粒度导致后提交快照反而排在旧快照之前（R2-F4）。
+func nextMonotonicReleaseTime(now time.Time, prev *time.Time) time.Time {
+	if prev != nil && !now.After(*prev) {
+		return prev.Add(time.Millisecond)
+	}
+	return now
+}
+
+func assignMonotonicKBReleaseTimeTx(tx *gorm.DB, release *domain.KBRelease) error {
+	var latest domain.KBRelease
+	var prev *time.Time
+	if err := tx.Model(&domain.KBRelease{}).
+		Select("created_at").
+		Where("kb_id = ?", release.KBID).
+		Order("created_at DESC").
+		Limit(1).
+		First(&latest).Error; err == nil {
+		prev = &latest.CreatedAt
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	release.CreatedAt = nextMonotonicReleaseTime(time.Now(), prev)
+	return nil
+}
+
 // PublishKBReleaseAtomic 在同一个 PG 事务内按 KB 锁行串行化发布：
-// 1) 锁 knowledge_bases 行防同 KB 并发发布交错；
-// 2) 若 nodeIDs 非空，完成节点状态更新、node_releases/audit 写入与 PG rag_jobs 入队；
-// 3) 写入 kb_releases、kb_release_node_releases 与 nav_releases 快照（F4）。
+// 1) 若携带 rag_jobs 租约则先校验归属（R2-F8）；
+// 2) 锁 knowledge_bases 行防同 KB 并发发布交错，并在锁内分配严格单调递增时间戳（R2-F4）；
+// 3) 若 nodeIDs 非空，完成节点状态更新、node_releases/audit 写入与 PG rag_jobs 入队；
+// 4) 写入 kb_releases、kb_release_node_releases 与 nav_releases 快照（F4）。
 func (r *KnowledgeBaseRepository) PublishKBReleaseAtomic(ctx context.Context, release *domain.KBRelease, nodeIDs []string) ([]string, error) {
 	var releaseIDs []string
+	lease, _ := domain.RagJobLeaseFromContext(ctx)
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := AssertLeaseTx(tx, lease); err != nil {
+			return err
+		}
 		var kb domain.KnowledgeBase
 		if err := tx.Model(&domain.KnowledgeBase{}).
 			Select("id").
@@ -724,6 +770,9 @@ func (r *KnowledgeBaseRepository) PublishKBReleaseAtomic(ctx context.Context, re
 			Clauses(clause.Locking{Strength: "UPDATE"}).
 			First(&kb).Error; err != nil {
 			return fmt.Errorf("lock kb for publish failed: %w", err)
+		}
+		if err := assignMonotonicKBReleaseTimeTx(tx, release); err != nil {
+			return fmt.Errorf("assign monotonic kb release time failed: %w", err)
 		}
 		if len(nodeIDs) > 0 {
 			ids, err := createNodeReleasesTx(tx, release.KBID, release.PublisherId, nodeIDs, true)
@@ -738,6 +787,68 @@ func (r *KnowledgeBaseRepository) PublishKBReleaseAtomic(ctx context.Context, re
 		return nil, err
 	}
 	return releaseIDs, nil
+}
+
+// MergeAndPublishNodeTranslationsAtomic 将译文合并与按需发布收拢到同一 PG 事务（R2-F8 / R2-F11）：
+// 锁序固定为 knowledge_bases -> nodes，避免与 PublishKBReleaseAtomic 死锁；
+// 事务内同时校验 rag_jobs 租约与 expectedSourceKey，杜绝慢翻译覆盖新版或发布中途插入的人工草稿。
+func (r *KnowledgeBaseRepository) MergeAndPublishNodeTranslationsAtomic(
+	ctx context.Context,
+	kbID, nodeID, userID string,
+	newTranslations map[string]domain.NodeTranslationContent,
+	overwrite bool,
+	translateContentKey string,
+	expectedSourceKey string,
+	publishRelease *domain.KBRelease,
+) (domain.NodeMeta, domain.NodeStatus, []string, bool, error) {
+	var mergedMeta domain.NodeMeta
+	var finalStatus domain.NodeStatus
+	var appliedLanguages []string
+	published := false
+	lease, _ := domain.RagJobLeaseFromContext(ctx)
+
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := AssertLeaseTx(tx, lease); err != nil {
+			return err
+		}
+		if publishRelease != nil {
+			var kb domain.KnowledgeBase
+			if err := tx.Model(&domain.KnowledgeBase{}).
+				Select("id").
+				Where("id = ?", kbID).
+				Clauses(clause.Locking{Strength: "UPDATE"}).
+				First(&kb).Error; err != nil {
+				return fmt.Errorf("lock kb for translated publish failed: %w", err)
+			}
+		}
+
+		var mergeErr error
+		mergedMeta, finalStatus, appliedLanguages, mergeErr = mergeNodeTranslationsTx(
+			tx, kbID, nodeID, userID, newTranslations, overwrite, translateContentKey, expectedSourceKey,
+		)
+		if mergeErr != nil {
+			return mergeErr
+		}
+
+		if publishRelease != nil && (len(appliedLanguages) > 0 || finalStatus != domain.NodeStatusPublished) {
+			if err := assignMonotonicKBReleaseTimeTx(tx, publishRelease); err != nil {
+				return fmt.Errorf("assign monotonic kb release time failed: %w", err)
+			}
+			if _, err := createNodeReleasesTx(tx, kbID, publishRelease.PublisherId, []string{nodeID}, true); err != nil {
+				return fmt.Errorf("create published translated node failed: %w", err)
+			}
+			if err := r.createKBReleaseTx(tx, publishRelease); err != nil {
+				return err
+			}
+			finalStatus = domain.NodeStatusPublished
+			published = true
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.NodeMeta{}, 0, nil, false, err
+	}
+	return mergedMeta, finalStatus, appliedLanguages, published, nil
 }
 
 func (r *KnowledgeBaseRepository) createKBReleaseTx(tx *gorm.DB, release *domain.KBRelease) error {
