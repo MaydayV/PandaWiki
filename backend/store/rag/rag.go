@@ -15,6 +15,7 @@ import (
 type QueryRecordsRequest struct {
 	DatasetID           string
 	Query               string
+	Lang                string
 	GroupIDs            []int
 	Tags                []string
 	SimilarityThreshold float64
@@ -23,13 +24,15 @@ type QueryRecordsRequest struct {
 }
 
 type UpsertRecordsRequest struct {
-	ID        string
-	DatasetID string
-	DocID     string
-	Title     string
-	Content   string
-	GroupIDs  []int
-	Tags      []string
+	ID           string
+	DatasetID    string
+	DocID        string
+	Title        string
+	Content      string
+	Lang         string
+	Translations map[string]string
+	GroupIDs     []int
+	Tags         []string
 }
 
 type DocumentMetadata struct {

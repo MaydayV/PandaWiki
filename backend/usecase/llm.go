@@ -593,6 +593,7 @@ func (u *LLMUsecase) SplitByTokenLimit(text string, maxTokens int) ([]string, er
 type GetRankNodesRequest struct {
 	DatasetID           string
 	Question            string
+	Lang                string
 	GroupIDs            []int
 	SimilarityThreshold float64
 	HistoryMessages     []*schema.Message
@@ -601,10 +602,15 @@ type GetRankNodesRequest struct {
 
 func (u *LLMUsecase) GetRankNodes(ctx context.Context, req GetRankNodesRequest) (string, []*domain.RankedNodeChunks, error) {
 	var rankedNodes []*domain.RankedNodeChunks
-	// retrieve related document chunks via pgvector RAG
+	queryLang := strings.TrimSpace(req.Lang)
+	if queryLang == "" {
+		queryLang = utils.RequestLanguageFromContext(ctx)
+	}
+	// retrieve related document chunks via pgvector hybrid RAG
 	rewrittenQuery, records, err := u.rag.QueryRecords(ctx, &rag.QueryRecordsRequest{
 		DatasetID:           req.DatasetID,
 		Query:               req.Question,
+		Lang:                queryLang,
 		GroupIDs:            req.GroupIDs,
 		SimilarityThreshold: req.SimilarityThreshold,
 		HistoryMsgs:         req.HistoryMessages,

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/chaitin/panda-wiki/domain"
 	"github.com/chaitin/panda-wiki/log"
@@ -101,6 +103,7 @@ func (u *GitHubSyncUsecase) SaveConfig(ctx context.Context, kbID string, req *do
 	if req.IntervalMinutes < 0 || req.IntervalMinutes > 1440 {
 		return fmt.Errorf("interval_minutes must be between 0 and 1440")
 	}
+	req.AutoTranslateLanguages = utils.UniqueLanguages(req.AutoTranslateLanguages)
 
 	// 读取已有配置：保留历史同步状态与已有 token（前端不回传明文 token）
 	existing, err := u.repo.GetSetting(ctx, kbID)
@@ -110,6 +113,8 @@ func (u *GitHubSyncUsecase) SaveConfig(ctx context.Context, kbID string, req *do
 	if existing != nil {
 		req.LastSyncAt = existing.LastSyncAt
 		req.LastSyncResult = existing.LastSyncResult
+		req.LastCommitSHA = existing.LastCommitSHA
+		req.LastSyncHasPendingWork = existing.LastSyncHasPendingWork
 	}
 
 	rawToken := strings.TrimSpace(req.Token)
@@ -119,6 +124,15 @@ func (u *GitHubSyncUsecase) SaveConfig(ctx context.Context, kbID string, req *do
 	}
 
 	repoChanged := existing == nil || existing.Repo != req.Repo || existing.Branch != req.Branch
+	syncBehaviorChanged := repoChanged ||
+		existing.DeleteOrphans != req.DeleteOrphans ||
+		existing.AutoPublish != req.AutoPublish ||
+		!slices.Equal(utils.UniqueLanguages(existing.AutoTranslateLanguages), req.AutoTranslateLanguages)
+	if syncBehaviorChanged {
+		// 仓库/分支/自动发布/自动翻译等策略变化时清除 HEAD 快照，确保下次同步完整对账。
+		req.LastCommitSHA = ""
+		req.LastSyncHasPendingWork = true
+	}
 	if req.Enabled || rawToken != "" || repoChanged {
 		client := githubsync.NewClient(plainToken)
 		if err := client.VerifyRepoAndBranch(ctx, req.Repo, req.Branch); err != nil {
@@ -181,6 +195,25 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	token := utils.DecryptSecret(cfg.Token)
 	client := githubsync.NewClient(token)
 
+	// 0. 快速检查分支 HEAD commit SHA：与上次成功同步一致且无待处理/失败标记时 0 成本跳过
+	headSHA, headErr := client.GetBranchHeadSHA(ctx, cfg.Repo, cfg.Branch)
+	if headErr != nil {
+		u.logger.Warn("fetch branch head sha failed, falling back to full tree sync",
+			log.String("kb_id", cfg.KBID),
+			log.Error(headErr))
+	} else if headSHA != "" && cfg.LastCommitSHA == headSHA && !cfg.LastSyncHasPendingWork {
+		result.Duration = time.Since(start).Round(time.Millisecond).String()
+		shortSHA := headSHA
+		if len(shortSHA) > 8 {
+			shortSHA = shortSHA[:8]
+		}
+		summary := fmt.Sprintf("up-to-date @ %s (%s)", shortSHA, result.Duration)
+		if err := u.repo.UpdateSyncStatus(ctx, cfg.KBID, time.Now(), summary, headSHA, false); err != nil {
+			u.logger.Error("save up-to-date sync status failed", log.Error(err))
+		}
+		return result, nil
+	}
+
 	// 1. 拉取仓库文件树
 	tree, err := client.GetTree(ctx, cfg.Repo, cfg.Branch)
 	if err != nil {
@@ -208,12 +241,24 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		return nil, err
 	}
 	syncedByPath := make(map[string]pgrepo.GitHubSyncedNode, len(synced))
+	// 单次同步跨文档图片 SHA 内存复用缓存：预加载所有已同步节点的图片映射，避免重复拉取与上传。
+	sharedImageCache := newSyncImageCache()
 	for _, n := range synced {
 		key := n.Path
 		if n.Type == int(domain.NodeTypeFolder) && !strings.HasPrefix(key, "folder:") {
 			key = "folder:" + n.NavId + "/" + key
 		}
 		syncedByPath[key] = n
+		if len(n.ImagesJSON) > 0 {
+			var imgs map[string]string
+			if json.Unmarshal(n.ImagesJSON, &imgs) == nil {
+				for k, v := range imgs {
+					if k != "" && v != "" {
+						sharedImageCache.Set(k, v)
+					}
+				}
+			}
+		}
 	}
 
 	// 3. 现有 nav 列表（按名称匹配复用）
@@ -244,6 +289,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	}
 
 	changedNodeIDs := make([]string, 0)
+	changedDocNodeIDs := make([]string, 0)
 
 	// getOrCreateFolders 按目录链取/建文件夹节点，返回最深一级的 parent 节点 id
 	getOrCreateFolders := func(ctx context.Context, dir, navID string) (string, error) {
@@ -282,25 +328,63 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 		return parentID, nil
 	}
 
-	// 4. 逐文件处理，仅收集本次实际创建或更新的节点用于自动发布
+	// 4. 筛选变更文件（F11：同时校验 md SHA、关联图片 SHA 与待发布态），并发拉取文件与转存图片（errgroup 上限 4）
+	type fetchSlot struct {
+		mdPath string
+		sha    string
+		doc    *preparedSyncDoc
+		err    error
+	}
+	toFetch := make([]fetchSlot, 0, len(mdPaths))
 	for _, mdPath := range mdPaths {
 		entry := treeByPath[mdPath]
+		if existing, ok := syncedByPath[mdPath]; ok {
+			skip, needsPublishOnly := shouldSkipSyncedFile(existing, entry.SHA, treeByPath, cfg.AutoPublish)
+			if skip {
+				result.Skipped++
+				if needsPublishOnly && existing.ID != "" {
+					changedNodeIDs = append(changedNodeIDs, existing.ID)
+					changedDocNodeIDs = append(changedDocNodeIDs, existing.ID)
+				}
+				continue
+			}
+		}
+		toFetch = append(toFetch, fetchSlot{mdPath: mdPath, sha: entry.SHA})
+	}
 
-		// sha 未变且节点已存在：跳过（省 LLM embed 成本）
-		if n, ok := syncedByPath[mdPath]; ok && n.SHA == entry.SHA {
-			result.Skipped++
+	if len(toFetch) > 0 {
+		g, gCtx := errgroup.WithContext(ctx)
+		g.SetLimit(githubSyncMaxConc)
+		for i := range toFetch {
+			idx := i
+			g.Go(func() error {
+				prepared, prepErr := u.prepareSyncDoc(gCtx, client, cfg, toFetch[idx].mdPath, toFetch[idx].sha, treeByPath, sharedImageCache)
+				toFetch[idx].doc = prepared
+				toFetch[idx].err = prepErr
+				return nil // 单文件失败不取消同批其他文件拉取
+			})
+		}
+		_ = g.Wait()
+	}
+
+	// 按确定性顺序落盘 DB，保证栏目/目录创建无并发竞争
+	for _, slot := range toFetch {
+		if slot.err != nil {
+			result.Failed++
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", slot.mdPath, slot.err))
+			u.logger.Error("sync md file failed", log.String("path", slot.mdPath), log.Error(slot.err))
 			continue
 		}
-
-		nodeID, changed, err := u.syncOneFile(ctx, client, cfg, mdPath, entry.SHA, treeByPath, getOrCreateNav, getOrCreateFolders, syncedByPath, result)
+		nodeID, changed, err := u.persistPreparedSyncDoc(ctx, cfg, slot.doc, getOrCreateNav, getOrCreateFolders, syncedByPath, result)
 		if err != nil {
 			result.Failed++
-			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", mdPath, err))
-			u.logger.Error("sync md file failed", log.String("path", mdPath), log.Error(err))
+			result.Errors = append(result.Errors, fmt.Sprintf("%s: %v", slot.mdPath, err))
+			u.logger.Error("persist synced md file failed", log.String("path", slot.mdPath), log.Error(err))
 			continue
 		}
 		if changed && nodeID != "" {
 			changedNodeIDs = append(changedNodeIDs, nodeID)
+			changedDocNodeIDs = append(changedDocNodeIDs, nodeID)
 		}
 	}
 
@@ -324,6 +408,7 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 	}
 
 	// 6. 自动发布：将本次新建/更新的变更节点走一次 KB release（或孤儿删除时刷新快照），触发 RAG 向量更新
+	publishFailed := false
 	if cfg.AutoPublish && (len(changedNodeIDs) > 0 || result.Deleted > 0) {
 		sort.Strings(changedNodeIDs)
 		if _, err := u.kbUsecase.CreateKBRelease(ctx, &domain.CreateKBReleaseReq{
@@ -332,59 +417,145 @@ func (u *GitHubSyncUsecase) RunSync(ctx context.Context, cfg *domain.GitHubSyncS
 			Tag:     time.Now().Format("github-20060102-150405"),
 			NodeIDs: changedNodeIDs,
 		}, "github_sync"); err != nil {
+			publishFailed = true
 			u.logger.Error("auto publish after sync failed", log.Error(err))
 			result.Errors = append(result.Errors, fmt.Sprintf("auto publish: %v", err))
 		}
 	}
 
+	// 7. 自动增量 AI 翻译：将变更文档按 rag_jobs 异步入队（原文 content hash 幂等，翻完按需自动发布并建双语索引）
+	translateEnqueueFailed := false
+	targetLangs := utils.UniqueLanguages(cfg.AutoTranslateLanguages)
+	if len(targetLangs) > 0 && len(changedDocNodeIDs) > 0 {
+		sort.Strings(changedDocNodeIDs)
+		uniqueDocIDs := slices.Compact(changedDocNodeIDs)
+		translateReqs := make([]*domain.NodeReleaseVectorRequest, 0, len(uniqueDocIDs))
+		for _, nodeID := range uniqueDocIDs {
+			translateReqs = append(translateReqs, &domain.NodeReleaseVectorRequest{
+				KBID:            cfg.KBID,
+				NodeID:          nodeID,
+				Action:          "translate",
+				TargetLanguages: targetLangs,
+				AutoPublish:     cfg.AutoPublish,
+			})
+		}
+		if err := u.ragRepo.AsyncUpdateNodeReleaseVector(ctx, translateReqs); err != nil {
+			translateEnqueueFailed = true
+			u.logger.Error("enqueue auto-translate jobs after github sync failed", log.Error(err))
+			result.Errors = append(result.Errors, fmt.Sprintf("auto translate enqueue: %v", err))
+		}
+	}
+
 	result.Duration = time.Since(start).Round(time.Millisecond).String()
-	u.recordSyncSuccess(ctx, cfg, result)
+	hasPendingWork := result.Failed > 0 || publishFailed || translateEnqueueFailed
+	committedSHA := ""
+	if !hasPendingWork {
+		committedSHA = headSHA
+	}
+	u.recordSyncSuccess(ctx, cfg, result, committedSHA, hasPendingWork)
 	return result, nil
 }
 
-// syncOneFile 处理单个 MD 文件：拉取 → front-matter → 图片转存 → 分类 → 建/更节点
-func (u *GitHubSyncUsecase) syncOneFile(
+type preparedSyncDoc struct {
+	mdPath    string
+	sha       string
+	navName   string
+	folderDir string
+	title     string
+	content   string
+	emoji     string
+	order     *float64
+	images    map[string]string
+}
+
+// syncImageCache 在单次同步中跨文档复用已上传图片（repoImagePath:blobSHA -> /static-file/...），
+// 避免多篇文档引用同一图片时重复从 GitHub 下载并上传 OSS。
+type syncImageCache struct {
+	mu   sync.RWMutex
+	urls map[string]string
+}
+
+func newSyncImageCache() *syncImageCache {
+	return &syncImageCache{urls: make(map[string]string)}
+}
+
+func (c *syncImageCache) Get(key string) (string, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	v, ok := c.urls[key]
+	return v, ok
+}
+
+func (c *syncImageCache) Set(key, val string) {
+	c.mu.Lock()
+	c.urls[key] = val
+	c.mu.Unlock()
+}
+
+// shouldSkipSyncedFile 判断已同步文件是否可以跳过拉取（F11）：
+// 1) md blob SHA 变化 → 不可跳过
+// 2) 引用的任意图片 blob SHA 变化或被删除 → 不可跳过（避免仅换图被误跳过）
+// 3) 开启 autoPublish 且节点仍未处于 Published（上次发布失败）→ 跳过拉取但纳入本次发布
+func shouldSkipSyncedFile(
+	existing pgrepo.GitHubSyncedNode,
+	entrySHA string,
+	treeByPath map[string]githubsync.TreeEntry,
+	autoPublish bool,
+) (skip bool, needsPublishOnly bool) {
+	if existing.SHA == "" || existing.SHA != entrySHA {
+		return false, false
+	}
+	if len(existing.ImagesJSON) > 0 {
+		var imgs map[string]string
+		if err := json.Unmarshal(existing.ImagesJSON, &imgs); err == nil {
+			for cacheKey := range imgs {
+				sep := strings.LastIndex(cacheKey, ":")
+				if sep <= 0 || sep >= len(cacheKey)-1 {
+					continue
+				}
+				imgPath := cacheKey[:sep]
+				imgSHA := cacheKey[sep+1:]
+				entry, ok := treeByPath[imgPath]
+				if !ok || entry.SHA != imgSHA {
+					return false, false
+				}
+			}
+		}
+	}
+	if autoPublish && existing.Status != int(domain.NodeStatusPublished) {
+		return true, true
+	}
+	return true, false
+}
+
+// prepareSyncDoc 并发安全地完成单文件的网络拉取、front-matter 解析与图片转存。
+func (u *GitHubSyncUsecase) prepareSyncDoc(
 	ctx context.Context,
 	client *githubsync.Client,
 	cfg *domain.GitHubSyncSetting,
 	mdPath, sha string,
 	treeByPath map[string]githubsync.TreeEntry,
-	getOrCreateNav func(string) (string, error),
-	getOrCreateFolders func(context.Context, string, string) (string, error),
-	syncedByPath map[string]pgrepo.GitHubSyncedNode,
-	result *domain.GitHubSyncResult,
-) (string, bool, error) {
+	imageCache *syncImageCache,
+) (*preparedSyncDoc, error) {
 	raw, err := client.GetRaw(ctx, cfg.Repo, cfg.Branch, mdPath, githubMaxFileSize)
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
 	doc, err := githubsync.ParseFrontMatter(raw)
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
 	if doc.FrontMatter.Order != nil && (*doc.FrontMatter.Order < 0 || *doc.FrontMatter.Order > domain.MaxPosition) {
-		return "", false, fmt.Errorf("front-matter order %v out of range [0, %v]", *doc.FrontMatter.Order, domain.MaxPosition)
+		return nil, fmt.Errorf("front-matter order %v out of range [0, %v]", *doc.FrontMatter.Order, domain.MaxPosition)
 	}
 
-	// 分类识别（优先级：front-matter category > 一级目录 > 默认栏目）
 	dir := path.Dir(mdPath)
 	navName := doc.FrontMatter.Category
 	if navName == "" && dir != "." {
 		navName = strings.SplitN(dir, "/", 2)[0]
 	}
-	navID, err := getOrCreateNav(navName)
-	if err != nil {
-		return "", false, err
-	}
 
-	existing, hasExisting := syncedByPath[mdPath]
-	existingImages := make(map[string]string)
-	if hasExisting && len(existing.ImagesJSON) > 0 {
-		_ = json.Unmarshal(existing.ImagesJSON, &existingImages)
-	}
 	newImages := make(map[string]string)
-
-	// 图片转存：相对路径图片按 blob sha 复用已有 OSS 对象，未缓存再拉取上传并改写链接
 	content := doc.Body
 	for _, ref := range githubsync.ExtractImageRefs(content) {
 		repoImagePath := githubsync.ResolveRelativePath(dir, ref.Path)
@@ -398,7 +569,7 @@ func (u *GitHubSyncUsecase) syncOneFile(
 			cacheKey = repoImagePath + ":" + imgEntry.SHA
 		}
 		if cacheKey != "" {
-			if cachedURL, ok := existingImages[cacheKey]; ok && cachedURL != "" {
+			if cachedURL, ok := imageCache.Get(cacheKey); ok && cachedURL != "" {
 				newImages[cacheKey] = cachedURL
 				content = strings.Replace(content, ref.FullText,
 					fmt.Sprintf("![%s](%s)", ref.Alt, cachedURL), 1)
@@ -418,6 +589,7 @@ func (u *GitHubSyncUsecase) syncOneFile(
 		}
 		staticURL := "/static-file/" + key
 		if cacheKey != "" {
+			imageCache.Set(cacheKey, staticURL)
 			newImages[cacheKey] = staticURL
 		}
 		content = strings.Replace(content, ref.FullText,
@@ -429,7 +601,6 @@ func (u *GitHubSyncUsecase) syncOneFile(
 		title = githubsync.TitleFromPath(mdPath)
 	}
 
-	// folder 链（category 指定 nav 时完整目录归属文件夹链，否则一级目录之外的部分归属文件夹链）
 	folderDir := ""
 	if dir != "." {
 		if doc.FrontMatter.Category != "" {
@@ -438,7 +609,35 @@ func (u *GitHubSyncUsecase) syncOneFile(
 			folderDir = strings.SplitN(strings.Trim(dir, "/"), "/", 2)[1]
 		}
 	}
-	parentID, err := getOrCreateFolders(ctx, folderDir, navID)
+
+	return &preparedSyncDoc{
+		mdPath:    mdPath,
+		sha:       sha,
+		navName:   navName,
+		folderDir: folderDir,
+		title:     title,
+		content:   content,
+		emoji:     doc.FrontMatter.Emoji,
+		order:     doc.FrontMatter.Order,
+		images:    newImages,
+	}, nil
+}
+
+// persistPreparedSyncDoc 将拉取并解析完成的文档写入数据库（栏目/目录/节点与 github_sync 映射）。
+func (u *GitHubSyncUsecase) persistPreparedSyncDoc(
+	ctx context.Context,
+	cfg *domain.GitHubSyncSetting,
+	prepared *preparedSyncDoc,
+	getOrCreateNav func(string) (string, error),
+	getOrCreateFolders func(context.Context, string, string) (string, error),
+	syncedByPath map[string]pgrepo.GitHubSyncedNode,
+	result *domain.GitHubSyncResult,
+) (string, bool, error) {
+	navID, err := getOrCreateNav(prepared.navName)
+	if err != nil {
+		return "", false, err
+	}
+	parentID, err := getOrCreateFolders(ctx, prepared.folderDir, navID)
 	if err != nil {
 		return "", false, err
 	}
@@ -446,61 +645,60 @@ func (u *GitHubSyncUsecase) syncOneFile(
 	contentType := domain.ContentTypeMD
 	syncInfo := &domain.NodeGitHubSync{
 		Repo:   cfg.Repo,
-		Path:   mdPath,
-		SHA:    sha,
-		Images: newImages,
+		Path:   prepared.mdPath,
+		SHA:    prepared.sha,
+		Images: prepared.images,
 	}
 
+	existing, hasExisting := syncedByPath[prepared.mdPath]
 	if hasExisting && existing.Type == int(domain.NodeTypeDocument) {
-		// 更新（包含栏目/父目录/排序/content_type/github_sync，单事务落盘）
 		if err := u.nodeRepo.UpdateNodeContent(ctx, &domain.UpdateNodeReq{
 			ID:          existing.ID,
 			KBID:        cfg.KBID,
 			NavId:       &navID,
 			ParentID:    &parentID,
-			Name:        &title,
-			Content:     &content,
-			Emoji:       &doc.FrontMatter.Emoji,
+			Name:        &prepared.title,
+			Content:     &prepared.content,
+			Emoji:       &prepared.emoji,
 			ContentType: &contentType,
-			Position:    doc.FrontMatter.Order,
+			Position:    prepared.order,
 			GitHubSync:  syncInfo,
 		}, "github_sync"); err != nil {
 			return "", false, fmt.Errorf("update node failed: %w", err)
 		}
-		syncedByPath[mdPath] = pgrepo.GitHubSyncedNode{
+		syncedByPath[prepared.mdPath] = pgrepo.GitHubSyncedNode{
 			ID:       existing.ID,
 			NavId:    navID,
 			ParentID: parentID,
-			Path:     mdPath,
-			SHA:      sha,
+			Path:     prepared.mdPath,
+			SHA:      prepared.sha,
 			Type:     int(domain.NodeTypeDocument),
 		}
 		result.Updated++
 		return existing.ID, true, nil
 	}
 
-	// 创建（节点与 github_sync 映射同事务落盘）
 	nodeID, err := u.nodeRepo.Create(ctx, &domain.CreateNodeReq{
 		KBID:        cfg.KBID,
 		NavId:       navID,
 		ParentID:    parentID,
 		Type:        domain.NodeTypeDocument,
-		Name:        title,
-		Content:     content,
-		Emoji:       doc.FrontMatter.Emoji,
+		Name:        prepared.title,
+		Content:     prepared.content,
+		Emoji:       prepared.emoji,
 		ContentType: &contentType,
-		Position:    doc.FrontMatter.Order,
+		Position:    prepared.order,
 		GitHubSync:  syncInfo,
 	}, "github_sync")
 	if err != nil {
 		return "", false, fmt.Errorf("create node failed: %w", err)
 	}
-	syncedByPath[mdPath] = pgrepo.GitHubSyncedNode{
+	syncedByPath[prepared.mdPath] = pgrepo.GitHubSyncedNode{
 		ID:       nodeID,
 		NavId:    navID,
 		ParentID: parentID,
-		Path:     mdPath,
-		SHA:      sha,
+		Path:     prepared.mdPath,
+		SHA:      prepared.sha,
 		Type:     int(domain.NodeTypeDocument),
 	}
 	result.Created++
@@ -508,14 +706,14 @@ func (u *GitHubSyncUsecase) syncOneFile(
 }
 
 // recordSyncSuccess 回写成功状态
-func (u *GitHubSyncUsecase) recordSyncSuccess(ctx context.Context, cfg *domain.GitHubSyncSetting, result *domain.GitHubSyncResult) {
+func (u *GitHubSyncUsecase) recordSyncSuccess(ctx context.Context, cfg *domain.GitHubSyncSetting, result *domain.GitHubSyncResult, committedSHA string, hasPendingWork bool) {
 	now := time.Now()
 	summary := fmt.Sprintf("created=%d updated=%d skipped=%d deleted=%d failed=%d (%s)",
 		result.Created, result.Updated, result.Skipped, result.Deleted, result.Failed, result.Duration)
 	if len(result.Errors) > 0 {
 		summary += " errors: " + strings.Join(result.Errors, "; ")
 	}
-	if err := u.repo.UpdateSyncStatus(ctx, cfg.KBID, now, summary); err != nil {
+	if err := u.repo.UpdateSyncStatus(ctx, cfg.KBID, now, summary, committedSHA, hasPendingWork); err != nil {
 		u.logger.Error("save sync result failed", log.Error(err))
 	}
 }
@@ -524,7 +722,7 @@ func (u *GitHubSyncUsecase) recordSyncSuccess(ctx context.Context, cfg *domain.G
 func (u *GitHubSyncUsecase) recordSyncFailure(ctx context.Context, cfg *domain.GitHubSyncSetting, syncErr error, start time.Time) {
 	now := time.Now()
 	summary := fmt.Sprintf("failed after %s: %v", time.Since(start).Round(time.Millisecond), syncErr)
-	if err := u.repo.UpdateSyncStatus(ctx, cfg.KBID, now, summary); err != nil {
+	if err := u.repo.UpdateSyncStatus(ctx, cfg.KBID, now, summary, "", true); err != nil {
 		u.logger.Error("save sync failure failed", log.Error(err))
 	}
 }

@@ -46,7 +46,7 @@ func TestClientGetRawTreeAndVerify(t *testing.T) {
 		case "/repos/org/wiki":
 			_, _ = w.Write([]byte(`{"full_name":"org/wiki"}`))
 		case "/repos/org/wiki/branches/feat/docs":
-			_, _ = w.Write([]byte(`{"name":"feat/docs"}`))
+			_, _ = w.Write([]byte(`{"name":"feat/docs","commit":{"sha":"deadbeef123456"}}`))
 		case "/repos/org/wiki/git/trees/feat/docs":
 			treeRequestURI = r.URL.EscapedPath()
 			_, _ = w.Write([]byte(`{"tree":[{"path":"docs/说明 #1.md","sha":"abc","type":"blob","size":10}],"truncated":false}`))
@@ -60,6 +60,9 @@ func TestClientGetRawTreeAndVerify(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, client.VerifyRepoAndBranch(ctx, "org/wiki", "feat/docs"))
+	headSHA, err := client.GetBranchHeadSHA(ctx, "org/wiki", "feat/docs")
+	require.NoError(t, err)
+	require.Equal(t, "deadbeef123456", headSHA)
 	require.Error(t, client.VerifyRepoAndBranch(ctx, "org/wiki", "non-existent"))
 
 	tree, err := client.GetTree(ctx, "org/wiki", "feat/docs")

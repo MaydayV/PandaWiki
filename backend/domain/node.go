@@ -134,28 +134,30 @@ type NodeGitHubSync struct {
 }
 
 type NodeMeta struct {
-	Summary               string                            `json:"summary"`
-	Emoji                 string                            `json:"emoji"`
-	ContentType           string                            `json:"content_type"`
-	Translations          map[string]NodeTranslationContent `json:"translations,omitempty"`
-	GitHubSync            *NodeGitHubSync                   `json:"-"`
-	LastSummaryContentKey string                            `json:"-"`
-	LastSummaryRequestID  string                            `json:"-"`
-	LastVectorContentKey  string                            `json:"-"`
-	LastVectorRequestID   string                            `json:"-"`
+	Summary                 string                            `json:"summary"`
+	Emoji                   string                            `json:"emoji"`
+	ContentType             string                            `json:"content_type"`
+	Translations            map[string]NodeTranslationContent `json:"translations,omitempty"`
+	GitHubSync              *NodeGitHubSync                   `json:"-"`
+	LastSummaryContentKey   string                            `json:"-"`
+	LastSummaryRequestID    string                            `json:"-"`
+	LastVectorContentKey    string                            `json:"-"`
+	LastVectorRequestID     string                            `json:"-"`
+	LastTranslateContentKey string                            `json:"-"`
 }
 
 // nodeMetaFields 是 NodeMeta 的持久化形态。幂等标记属于内部状态，不进入 API/Swagger。
 type nodeMetaFields struct {
-	Summary               string                            `json:"summary"`
-	Emoji                 string                            `json:"emoji"`
-	ContentType           string                            `json:"content_type"`
-	Translations          map[string]NodeTranslationContent `json:"translations,omitempty"`
-	GitHubSync            *NodeGitHubSync                   `json:"github_sync,omitempty"`
-	LastSummaryContentKey string                            `json:"last_summary_content_key,omitempty"`
-	LastSummaryRequestID  string                            `json:"last_summary_request_id,omitempty"`
-	LastVectorContentKey  string                            `json:"last_vector_content_key,omitempty"`
-	LastVectorRequestID   string                            `json:"last_vector_request_id,omitempty"`
+	Summary                 string                            `json:"summary"`
+	Emoji                   string                            `json:"emoji"`
+	ContentType             string                            `json:"content_type"`
+	Translations            map[string]NodeTranslationContent `json:"translations,omitempty"`
+	GitHubSync              *NodeGitHubSync                   `json:"github_sync,omitempty"`
+	LastSummaryContentKey   string                            `json:"last_summary_content_key,omitempty"`
+	LastSummaryRequestID    string                            `json:"last_summary_request_id,omitempty"`
+	LastVectorContentKey    string                            `json:"last_vector_content_key,omitempty"`
+	LastVectorRequestID     string                            `json:"last_vector_request_id,omitempty"`
+	LastTranslateContentKey string                            `json:"last_translate_content_key,omitempty"`
 }
 
 type NodeTranslationContent struct {

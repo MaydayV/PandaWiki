@@ -186,16 +186,39 @@ func (c *Client) VerifyRepo(ctx context.Context, repo string) error {
 	return err
 }
 
+// branchResponse 是 branches API 的响应（仅截取 HEAD commit SHA）
+type branchResponse struct {
+	Commit struct {
+		SHA string `json:"sha"`
+	} `json:"commit"`
+}
+
+// GetBranchHeadSHA 获取目标分支当前 HEAD commit SHA，用于增量 0 成本跳过检查。
+func (c *Client) GetBranchHeadSHA(ctx context.Context, repo, branch string) (string, error) {
+	if err := ValidateRepoName(repo); err != nil {
+		return "", err
+	}
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return "", fmt.Errorf("branch is required")
+	}
+	data, err := c.get(ctx, fmt.Sprintf("%s/repos/%s/branches/%s", c.apiBase, repo, escapeGitHubPath(branch)))
+	if err != nil {
+		return "", err
+	}
+	var resp branchResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return "", fmt.Errorf("unmarshal branch response failed: %w", err)
+	}
+	return strings.TrimSpace(resp.Commit.SHA), nil
+}
+
 // VerifyRepoAndBranch 校验仓库及目标分支均可达。
 func (c *Client) VerifyRepoAndBranch(ctx context.Context, repo, branch string) error {
 	if err := c.VerifyRepo(ctx, repo); err != nil {
 		return err
 	}
-	branch = strings.TrimSpace(branch)
-	if branch == "" {
-		return fmt.Errorf("branch is required")
-	}
-	if _, err := c.get(ctx, fmt.Sprintf("%s/repos/%s/branches/%s", c.apiBase, repo, escapeGitHubPath(branch))); err != nil {
+	if _, err := c.GetBranchHeadSHA(ctx, repo, branch); err != nil {
 		return fmt.Errorf("verify branch %q failed: %w", branch, err)
 	}
 	return nil

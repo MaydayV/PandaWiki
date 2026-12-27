@@ -66,6 +66,16 @@ func NewDB(config *config.Config) (*DB, error) {
 // ensureUpgradedColumns 为不走增量迁移脚本的存量库幂等补齐新增关键列与索引，
 // 避免升级后接口因缺列报错。
 func ensureUpgradedColumns(db *gorm.DB) error {
+	if err := ensureAPITokenIndexColumn(db); err != nil {
+		return err
+	}
+	if err := ensureRagChunksHybridAndLang(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureAPITokenIndexColumn(db *gorm.DB) error {
 	var hasAPITokens bool
 	if err := db.Raw(`
 SELECT EXISTS (
@@ -104,6 +114,41 @@ SELECT EXISTS (
 		}
 		return nil
 	})
+}
+
+// ensureRagChunksHybridAndLang 为存量库幂等补齐 rag_chunks.lang 列、语言复合索引以及
+// pg_trgm 扩展与三元组 GIN 索引；若数据库账号无权限创建扩展则记录告警并优雅降级。
+func ensureRagChunksHybridAndLang(db *gorm.DB) error {
+	var hasRagChunks bool
+	if err := db.Raw(`
+SELECT EXISTS (
+	SELECT 1 FROM information_schema.tables
+	WHERE table_schema = 'public' AND table_name = 'rag_chunks'
+)`).Scan(&hasRagChunks).Error; err != nil {
+		return fmt.Errorf("check rag_chunks table failed: %w", err)
+	}
+	if !hasRagChunks {
+		return nil
+	}
+
+	if err := db.Exec(`ALTER TABLE rag_chunks ADD COLUMN IF NOT EXISTS lang VARCHAR(16) NOT NULL DEFAULT ''`).Error; err != nil {
+		return fmt.Errorf("add rag_chunks.lang column failed: %w", err)
+	}
+	if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_rag_chunks_dataset_lang ON rag_chunks (dataset_id, lang)`).Error; err != nil {
+		return fmt.Errorf("create idx_rag_chunks_dataset_lang failed: %w", err)
+	}
+
+	if err := db.Exec(`CREATE EXTENSION IF NOT EXISTS pg_trgm`).Error; err != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to enable pg_trgm extension (hybrid keyword search will fallback): %v\n", err)
+		return nil
+	}
+	var hasTrgm bool
+	if err := db.Raw(`SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')`).Scan(&hasTrgm).Error; err == nil && hasTrgm {
+		if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_rag_chunks_content_trgm ON rag_chunks USING gin (content gin_trgm_ops)`).Error; err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to create idx_rag_chunks_content_trgm: %v\n", err)
+		}
+	}
+	return nil
 }
 
 func ensureSchemaInitialized(db *gorm.DB) error {

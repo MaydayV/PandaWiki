@@ -11,6 +11,7 @@ export interface DomainGitHubSyncSetting {
   interval_minutes: number;
   delete_orphans: boolean;
   auto_publish: boolean;
+  auto_translate_languages?: string[];
   last_sync_at?: string;
   last_sync_result?: string;
 }

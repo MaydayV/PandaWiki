@@ -3,6 +3,8 @@ package mq
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,8 +15,10 @@ import (
 )
 
 const (
-	ragJobPollInterval = time.Second
-	ragJobBatchSize    = 8
+	ragJobPollInterval      = time.Second
+	ragJobBatchSize         = 8
+	defaultRAGWorkerConc    = 3
+	maxRAGWorkerConcurrency = 16
 	// processing 超过该时长的任务视为 worker 崩溃残留，重回队列
 	ragJobStaleTimeout = 10 * time.Minute
 	// 僵尸任务回收的检查间隔
@@ -42,31 +46,65 @@ func NewRAGJobWorker(
 	}
 }
 
+func (w *RAGJobWorker) workerConcurrency() int {
+	if w.config == nil || w.config.RAG.PG.WorkerConcurrency <= 0 {
+		return defaultRAGWorkerConc
+	}
+	if w.config.RAG.PG.WorkerConcurrency > maxRAGWorkerConcurrency {
+		return maxRAGWorkerConcurrency
+	}
+	return w.config.RAG.PG.WorkerConcurrency
+}
+
 func (w *RAGJobWorker) Start(ctx context.Context) {
 	if !w.config.RunWorker || w.config.RAG.Provider != "pg" {
 		return
 	}
-	workerID := uuid.NewString()
-	w.logger.Info("start rag job worker", log.String("worker_id", workerID))
+	baseWorkerID := uuid.NewString()
+	concurrency := w.workerConcurrency()
+	w.logger.Info("start rag job worker",
+		log.String("worker_id", baseWorkerID),
+		log.Int("concurrency", concurrency))
 
-	ticker := time.NewTicker(ragJobPollInterval)
-	defer ticker.Stop()
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		workerID := fmt.Sprintf("%s-%d", baseWorkerID, i+1)
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			w.runWorkerLoop(ctx, id)
+		}(workerID)
+	}
+
 	requeueTicker := time.NewTicker(ragJobRequeueInterval)
 	defer requeueTicker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
+			wg.Wait()
 			w.logger.Info("rag job worker stopped")
 			return
-		case <-ticker.C:
-			w.processBatch(ctx, workerID)
 		case <-requeueTicker.C:
 			if n, err := w.repo.RequeueStale(ctx, ragJobStaleTimeout); err != nil {
 				w.logger.Error("requeue stale rag jobs failed", log.Error(err))
 			} else if n > 0 {
 				w.logger.Warn("requeued stale rag jobs", log.Int64("count", n))
 			}
+		}
+	}
+}
+
+func (w *RAGJobWorker) runWorkerLoop(ctx context.Context, workerID string) {
+	ticker := time.NewTicker(ragJobPollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.processBatch(ctx, workerID)
 		}
 	}
 }

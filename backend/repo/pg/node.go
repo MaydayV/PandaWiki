@@ -1987,6 +1987,18 @@ func (r *NodeRepository) MergeNodeTranslations(
 	newTranslations map[string]domain.NodeTranslationContent,
 	overwrite bool,
 ) (domain.NodeMeta, domain.NodeStatus, []string, error) {
+	return r.MergeNodeTranslationsWithContentKey(ctx, kbID, nodeID, userID, newTranslations, overwrite, "")
+}
+
+// MergeNodeTranslationsWithContentKey 在 MergeNodeTranslations 基础上可选记录翻译幂等内容键，
+// 供异步自动翻译任务去重（原文未变化时不重复调用 LLM）。
+func (r *NodeRepository) MergeNodeTranslationsWithContentKey(
+	ctx context.Context,
+	kbID, nodeID, userID string,
+	newTranslations map[string]domain.NodeTranslationContent,
+	overwrite bool,
+	translateContentKey string,
+) (domain.NodeMeta, domain.NodeStatus, []string, error) {
 	var mergedMeta domain.NodeMeta
 	var finalStatus domain.NodeStatus
 	var appliedLanguages []string
@@ -2027,9 +2039,12 @@ func (r *NodeRepository) MergeNodeTranslations(
 
 		mergedMeta = current.Meta
 		mergedMeta.Translations = normalized
+		if translateContentKey != "" {
+			mergedMeta.LastTranslateContentKey = translateContentKey
+		}
 		finalStatus = current.Status
 
-		if len(appliedLanguages) == 0 {
+		if len(appliedLanguages) == 0 && (translateContentKey == "" || current.Meta.LastTranslateContentKey == translateContentKey) {
 			return nil
 		}
 
@@ -2037,7 +2052,7 @@ func (r *NodeRepository) MergeNodeTranslations(
 			"meta":      mergedMeta,
 			"editor_id": userID,
 		}
-		if current.Status != domain.NodeStatusUnreleased {
+		if len(appliedLanguages) > 0 && current.Status != domain.NodeStatusUnreleased {
 			updateMap["status"] = domain.NodeStatusDraft
 			updateMap["edit_time"] = time.Now()
 			finalStatus = domain.NodeStatusDraft

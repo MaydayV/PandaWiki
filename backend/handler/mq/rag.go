@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +18,7 @@ import (
 	"github.com/chaitin/panda-wiki/repo/pg"
 	"github.com/chaitin/panda-wiki/store/rag"
 	"github.com/chaitin/panda-wiki/usecase"
+	"github.com/chaitin/panda-wiki/utils"
 )
 
 type RAGMQHandler struct {
@@ -74,9 +77,9 @@ func (h *RAGMQHandler) ProcessVectorRequest(ctx context.Context, request *domain
 				log.String("request_id", request.RequestID))
 			return nil
 		}
-		// 幂等键由发布快照本身派生，而不是每批随机生成的 request_id。
-		// 这样调用方重复发起同一逻辑操作时也能被拦截。
-		dedupeKey := nodeReleaseVectorKey(nodeRelease.ID, nodeRelease.Content)
+		// 幂等键由发布快照正文与译文共同派生，而不是每批随机生成的 request_id。
+		// 这样译文新增/变更后会重新触发双语向量索引，而重复投递仍会被拦截。
+		dedupeKey := nodeReleaseVectorKey(nodeRelease.ID, nodeRelease.Content, nodeRelease.Meta.Translations)
 		if !request.Force && nodeRelease.Meta.LastVectorContentKey == dedupeKey {
 			h.logger.Debug("upsert already processed, skip",
 				log.Any("node_release_id", request.NodeReleaseID),
@@ -115,12 +118,13 @@ func (h *RAGMQHandler) ProcessVectorRequest(ctx context.Context, request *domain
 			}
 		}
 		docID, err = h.rag.UpsertRecords(ctx, &rag.UpsertRecordsRequest{
-			ID:        nodeRelease.ID,
-			Title:     nodeRelease.Name,
-			DatasetID: kb.DatasetID,
-			DocID:     docID,
-			Content:   nodeRelease.Content,
-			GroupIDs:  groupIds,
+			ID:           nodeRelease.ID,
+			Title:        nodeRelease.Name,
+			DatasetID:    kb.DatasetID,
+			DocID:        docID,
+			Content:      nodeRelease.Content,
+			Translations: buildTranslationIndexMap(nodeRelease.Meta.Translations),
+			GroupIDs:     groupIds,
 		})
 		if err != nil {
 			if h.config.RAG.Provider == "pg" {
@@ -212,10 +216,123 @@ func (h *RAGMQHandler) ProcessVectorRequest(ctx context.Context, request *domain
 		}
 
 		h.logger.Info("summary node content vector success", log.Any("node_id", request.NodeID), log.Any("summary", summary))
+	case "translate":
+		if err := h.processTranslateRequest(ctx, request); err != nil {
+			return fmt.Errorf("translate node failed: %w", err)
+		}
 	default:
 		h.logger.Warn("unknown vector request action", log.String("action", request.Action))
 	}
 
+	return nil
+}
+
+// processTranslateRequest 异步执行 Git Push 等触发的增量 AI 翻译：
+// 按原文 content hash + 目标语种列表做幂等去重，未改不重翻；翻完按需自动发布并触发双语 RAG 索引。
+func (h *RAGMQHandler) processTranslateRequest(ctx context.Context, request *domain.NodeReleaseVectorRequest) error {
+	targetLanguages := utils.UniqueLanguages(request.TargetLanguages)
+	if len(targetLanguages) == 0 {
+		return nil
+	}
+	node, err := h.nodeRepo.GetNodeByID(ctx, request.NodeID)
+	if err != nil {
+		return fmt.Errorf("get node failed: %w", err)
+	}
+	if node.KBID != request.KBID {
+		return domain.ErrPermissionDenied
+	}
+	if node.Type == domain.NodeTypeFolder {
+		return nil
+	}
+
+	dedupeKey := translateContentKey(node, targetLanguages)
+	allPresent := true
+	for _, lang := range targetLanguages {
+		if tr, ok := node.Meta.Translations[lang]; !ok ||
+			(strings.TrimSpace(tr.Name) == "" && strings.TrimSpace(tr.Content) == "") {
+			allPresent = false
+			break
+		}
+	}
+	if !request.Force && node.Meta.LastTranslateContentKey == dedupeKey && allPresent {
+		if request.AutoPublish && node.Status != domain.NodeStatusPublished {
+			return h.publishTranslatedNode(ctx, request.KBID, request.NodeID)
+		}
+		h.logger.Debug("node translation already up-to-date, skip",
+			log.String("node_id", request.NodeID),
+			log.String("dedupe_key", dedupeKey))
+		return nil
+	}
+
+	model, err := h.modelUsecase.GetChatModel(ctx)
+	if err != nil {
+		return fmt.Errorf("get chat model failed: %w", err)
+	}
+
+	newTranslations := make(map[string]domain.NodeTranslationContent, len(targetLanguages))
+	for _, targetLang := range targetLanguages {
+		translated, err := h.llmUsecase.TranslateNode(
+			ctx,
+			model,
+			"auto",
+			targetLang,
+			node.Name,
+			node.Content,
+			node.Meta.Summary,
+		)
+		if err != nil {
+			return fmt.Errorf("translate node %s to %s failed: %w", request.NodeID, targetLang, err)
+		}
+		newTranslations[targetLang] = *translated
+	}
+
+	_, latestStatus, applied, err := h.nodeRepo.MergeNodeTranslationsWithContentKey(
+		ctx,
+		request.KBID,
+		request.NodeID,
+		"github_sync",
+		newTranslations,
+		true,
+		dedupeKey,
+	)
+	if err != nil {
+		return fmt.Errorf("merge node translations failed: %w", err)
+	}
+
+	if request.AutoPublish && (len(applied) > 0 || latestStatus != domain.NodeStatusPublished) {
+		if err := h.publishTranslatedNode(ctx, request.KBID, request.NodeID); err != nil {
+			return err
+		}
+	}
+
+	h.logger.Info("async auto-translate node success",
+		log.String("node_id", request.NodeID),
+		log.Any("languages", applied),
+		log.Any("auto_publish", request.AutoPublish))
+	return nil
+}
+
+func (h *RAGMQHandler) publishTranslatedNode(ctx context.Context, kbID, nodeID string) error {
+	releaseIDs, err := h.nodeRepo.CreateNodeReleasesAndEnqueueRagJobs(ctx, kbID, "github_sync", []string{nodeID})
+	if err != nil {
+		return fmt.Errorf("create node release for translated node failed: %w", err)
+	}
+	release := &domain.KBRelease{
+		ID:          uuid.New().String(),
+		KBID:        kbID,
+		Tag:         fmt.Sprintf("auto-translation-%s", time.Now().Format("20060102150405")),
+		Message:     fmt.Sprintf("Auto publish translated content for node %s", nodeID),
+		PublisherId: "github_sync",
+		CreatedAt:   time.Now(),
+	}
+	if err := h.kbRepo.CreateKBRelease(ctx, release); err != nil {
+		if len(releaseIDs) > 0 {
+			if revertErr := h.nodeRepo.RevertNodeReleases(ctx, kbID, releaseIDs); revertErr != nil {
+				return fmt.Errorf("create kb release failed: %w (compensation also failed: %w)", err, revertErr)
+			}
+		}
+		return fmt.Errorf("create kb release failed: %w", err)
+	}
 	return nil
 }
 
@@ -281,11 +398,73 @@ func groupUpdateDocID(latestDocID, requestedDocID string) string {
 	return requestedDocID
 }
 
-// nodeReleaseVectorKey 返回发布快照的确定性幂等键。
+// nodeReleaseVectorKey 返回发布快照的确定性幂等键（包含正文及全部启用语种译文）。
 // 快照内容不可变，因此同一 release 无论被重复投递多少次都只会成功索引一次。
-func nodeReleaseVectorKey(nodeReleaseID, content string) string {
-	sum := sha256.Sum256([]byte(nodeReleaseID + ":" + content))
-	return fmt.Sprintf("upsert:%x", sum)
+func nodeReleaseVectorKey(nodeReleaseID, content string, translations map[string]domain.NodeTranslationContent) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(nodeReleaseID))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(content))
+	if len(translations) > 0 {
+		langs := make([]string, 0, len(translations))
+		for lang := range translations {
+			langs = append(langs, lang)
+		}
+		sort.Strings(langs)
+		for _, lang := range langs {
+			tr := translations[lang]
+			_, _ = h.Write([]byte("|"))
+			_, _ = h.Write([]byte(utils.NormalizeLanguageCode(lang)))
+			_, _ = h.Write([]byte(":"))
+			_, _ = h.Write([]byte(tr.Name))
+			_, _ = h.Write([]byte("\x00"))
+			_, _ = h.Write([]byte(tr.Content))
+		}
+	}
+	return fmt.Sprintf("upsert:%x", h.Sum(nil))
+}
+
+func buildTranslationIndexMap(translations map[string]domain.NodeTranslationContent) map[string]string {
+	if len(translations) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(translations))
+	for lang, tr := range translations {
+		code := utils.NormalizeLanguageCode(lang)
+		if code == "" {
+			continue
+		}
+		body := strings.TrimSpace(tr.Content)
+		title := strings.TrimSpace(tr.Name)
+		if body == "" && title == "" {
+			continue
+		}
+		if title != "" && body != "" && !strings.HasPrefix(body, "# ") {
+			out[code] = "# " + title + "\n\n" + body
+		} else if body != "" {
+			out[code] = body
+		} else {
+			out[code] = "# " + title
+		}
+	}
+	return out
+}
+
+// translateContentKey 由节点原文与排序后的目标语种派生，原文不变时增量翻译自动跳过。
+func translateContentKey(node *domain.Node, targetLanguages []string) string {
+	sortedLangs := append([]string(nil), targetLanguages...)
+	sort.Strings(sortedLangs)
+	h := sha256.New()
+	_, _ = h.Write([]byte(node.ID))
+	_, _ = h.Write([]byte(":"))
+	_, _ = h.Write([]byte(node.Name))
+	_, _ = h.Write([]byte("\x00"))
+	_, _ = h.Write([]byte(node.Content))
+	_, _ = h.Write([]byte("\x00"))
+	_, _ = h.Write([]byte(node.Meta.Summary))
+	_, _ = h.Write([]byte("\x00"))
+	_, _ = h.Write([]byte(strings.Join(sortedLangs, ",")))
+	return fmt.Sprintf("translate:%x", h.Sum(nil))
 }
 
 // summaryContentKey 以节点当前内容作为幂等键，内容变化后允许重新生成摘要。

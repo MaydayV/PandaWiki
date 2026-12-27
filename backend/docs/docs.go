@@ -7778,6 +7778,13 @@ const docTemplate = `{
                     "description": "同步后自动发布（触发 RAG 向量更新）",
                     "type": "boolean"
                 },
+                "auto_translate_languages": {
+                    "description": "同步后自动增量 AI 翻译的目标语种",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "branch": {
                     "description": "默认 main",
                     "type": "string"
@@ -7799,8 +7806,15 @@ const docTemplate = `{
                 "kb_id": {
                     "type": "string"
                 },
+                "last_commit_sha": {
+                    "description": "最近一次完全成功的分支 HEAD commit SHA",
+                    "type": "string"
+                },
                 "last_sync_at": {
                     "type": "string"
+                },
+                "last_sync_has_pending_work": {
+                    "type": "boolean"
                 },
                 "last_sync_result": {
                     "description": "最近一次同步摘要/错误",

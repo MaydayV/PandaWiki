@@ -841,11 +841,13 @@ CREATE INDEX IF NOT EXISTS node_release_backup_deleted_at_idx ON node_release_ba
 
 -- >>> BEGIN pgvector_rag (stack-slim)
 CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 CREATE TABLE IF NOT EXISTS rag_chunks (
     id          TEXT PRIMARY KEY,
     dataset_id  TEXT NOT NULL,
     doc_id      TEXT NOT NULL,
+    lang        VARCHAR(16) NOT NULL DEFAULT '',
     content     TEXT NOT NULL,
     embedding   vector(1024) NOT NULL,
     group_ids   INT[] NOT NULL DEFAULT '{}',
@@ -856,7 +858,9 @@ CREATE TABLE IF NOT EXISTS rag_chunks (
 
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_dataset_id ON rag_chunks (dataset_id);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc_id ON rag_chunks (dataset_id, doc_id);
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_dataset_lang ON rag_chunks (dataset_id, lang);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_group_ids ON rag_chunks USING gin (group_ids);
+CREATE INDEX IF NOT EXISTS idx_rag_chunks_content_trgm ON rag_chunks USING gin (content gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS idx_rag_chunks_embedding ON rag_chunks USING hnsw (embedding vector_cosine_ops);
 -- <<< END pgvector_rag
 

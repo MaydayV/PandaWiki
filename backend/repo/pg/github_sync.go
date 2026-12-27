@@ -77,9 +77,9 @@ func (r *GitHubSyncRepo) SaveSetting(ctx context.Context, kbID string, cfg *doma
 	})
 }
 
-// UpdateSyncStatus 在事务中基于最新配置记录仅回写同步时间与结果，
+// UpdateSyncStatus 在事务中基于最新配置记录仅回写同步时间、结果及 commit/pending 状态，
 // 避免并发保存的新配置被同步前的旧快照覆盖。
-func (r *GitHubSyncRepo) UpdateSyncStatus(ctx context.Context, kbID string, lastSyncAt time.Time, lastSyncResult string) error {
+func (r *GitHubSyncRepo) UpdateSyncStatus(ctx context.Context, kbID string, lastSyncAt time.Time, lastSyncResult string, lastCommitSHA string, hasPendingWork bool) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var setting domain.Setting
 		err := tx.Table("settings").
@@ -99,6 +99,10 @@ func (r *GitHubSyncRepo) UpdateSyncStatus(ctx context.Context, kbID string, last
 		cfg.KBID = kbID
 		cfg.LastSyncAt = &lastSyncAt
 		cfg.LastSyncResult = lastSyncResult
+		if lastCommitSHA != "" {
+			cfg.LastCommitSHA = lastCommitSHA
+		}
+		cfg.LastSyncHasPendingWork = hasPendingWork
 		value, err := json.Marshal(&cfg)
 		if err != nil {
 			return fmt.Errorf("marshal github sync setting failed: %w", err)
@@ -118,6 +122,7 @@ type GitHubSyncedNode struct {
 	Path       string `gorm:"column:path"`
 	SHA        string `gorm:"column:sha"`
 	Type       int    `gorm:"column:type"`
+	Status     int    `gorm:"column:status"`
 	ImagesJSON []byte `gorm:"column:images_json"`
 }
 
@@ -125,7 +130,7 @@ type GitHubSyncedNode struct {
 func (r *GitHubSyncRepo) GetSyncedNodes(ctx context.Context, kbID, repoFullName string) ([]GitHubSyncedNode, error) {
 	var nodes []GitHubSyncedNode
 	err := r.db.WithContext(ctx).Model(&domain.Node{}).
-		Select("id, name, nav_id, parent_id, type, meta->'github_sync'->>'path' as path, meta->'github_sync'->>'sha' as sha, meta->'github_sync'->'images' as images_json").
+		Select("id, name, nav_id, parent_id, type, status, meta->'github_sync'->>'path' as path, meta->'github_sync'->>'sha' as sha, meta->'github_sync'->'images' as images_json").
 		Where("kb_id = ? AND meta->'github_sync'->>'repo' = ?", kbID, repoFullName).
 		Find(&nodes).Error
 	if err != nil {

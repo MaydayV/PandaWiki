@@ -2,8 +2,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Button,
+  Checkbox,
   Divider,
   FormControlLabel,
+  FormGroup,
   Stack,
   Switch,
   TextField,
@@ -33,6 +35,11 @@ const isValidRepo = (repo: string) => {
   );
 };
 
+const AUTO_TRANSLATE_LANGUAGE_OPTIONS = [
+  { code: 'zh-CN', label: '简体中文 (zh-CN)' },
+  { code: 'en-US', label: 'English (en-US)' },
+];
+
 const defaultConfig = (kbId: string): DomainGitHubSyncSetting => ({
   kb_id: kbId,
   enabled: false,
@@ -42,6 +49,7 @@ const defaultConfig = (kbId: string): DomainGitHubSyncSetting => ({
   interval_minutes: 0,
   delete_orphans: false,
   auto_publish: true,
+  auto_translate_languages: [],
 });
 
 const CardGitHubSync = () => {
@@ -197,6 +205,35 @@ const CardGitHubSync = () => {
         }
         label='同步后自动发布（触发 AI 向量更新）'
       />
+      <Stack spacing={0.5}>
+        <Typography variant='body2' color='text.secondary'>
+          同步后自动增量 AI 翻译并更新双语索引（可选）
+        </Typography>
+        <FormGroup row>
+          {AUTO_TRANSLATE_LANGUAGE_OPTIONS.map(option => {
+            const selected = config.auto_translate_languages || [];
+            const checked = selected.includes(option.code);
+            return (
+              <FormControlLabel
+                key={option.code}
+                control={
+                  <Checkbox
+                    size='small'
+                    checked={checked}
+                    onChange={e => {
+                      const next = e.target.checked
+                        ? Array.from(new Set([...selected, option.code]))
+                        : selected.filter(code => code !== option.code);
+                      update({ auto_translate_languages: next });
+                    }}
+                  />
+                }
+                label={option.label}
+              />
+            );
+          })}
+        </FormGroup>
+      </Stack>
       <FormControlLabel
         control={
           <Switch

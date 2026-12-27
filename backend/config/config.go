@@ -55,8 +55,10 @@ type RAGConfig struct {
 }
 
 type PGRAGConfig struct {
-	EmbeddingDim    int `mapstructure:"embedding_dim"`
-	ChunkTokenLimit int `mapstructure:"chunk_token_limit"`
+	EmbeddingDim      int  `mapstructure:"embedding_dim"`
+	ChunkTokenLimit   int  `mapstructure:"chunk_token_limit"`
+	WorkerConcurrency int  `mapstructure:"worker_concurrency"`
+	HybridSearch      bool `mapstructure:"hybrid_search"`
 }
 
 type RedisConfig struct {
@@ -111,8 +113,10 @@ func NewConfig() (*Config, error) {
 		RAG: RAGConfig{
 			Provider: "pg",
 			PG: PGRAGConfig{
-				EmbeddingDim:    1024,
-				ChunkTokenLimit: 512,
+				EmbeddingDim:      1024,
+				ChunkTokenLimit:   512,
+				WorkerConcurrency: 3,
+				HybridSearch:      true,
 			},
 		},
 		Redis: RedisConfig{
@@ -240,6 +244,17 @@ func overrideWithEnv(c *Config) {
 		if i, err := strconv.Atoi(env); err == nil {
 			c.RAG.PG.ChunkTokenLimit = i
 		}
+	}
+	if env := os.Getenv("RAG_PG_WORKER_CONCURRENCY"); env != "" {
+		if i, err := strconv.Atoi(env); err == nil && i > 0 {
+			if i > 16 {
+				i = 16
+			}
+			c.RAG.PG.WorkerConcurrency = i
+		}
+	}
+	if env := os.Getenv("RAG_PG_HYBRID_SEARCH"); env != "" {
+		c.RAG.PG.HybridSearch = env == "1" || env == "true" || env == "TRUE"
 	}
 	// redis
 	if env := os.Getenv("REDIS_ADDR"); env != "" {

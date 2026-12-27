@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/JohannesKaufmann/html-to-markdown/v2/converter"
 	modelkitDomain "github.com/chaitin/ModelKit/v2/domain"
@@ -30,13 +32,15 @@ const (
 	pgVectorTopK         = 30
 	pgVectorRetrieveK    = 10
 	pgEmbeddingBatchSize = 16
-	pgRewritePrompt      = "根据对话历史，将用户的最新问题改写为适合知识库检索的独立查询。只输出改写后的查询，不要解释。"
+	pgHybridRRFK         = 60.0
+	pgRewritePrompt      = "Rewrite the user's latest question into a standalone search query using the conversation history. Strictly preserve the exact language of the user's latest question (do not translate between Chinese and English or any other language). Output only the rewritten query with no explanation."
 )
 
 type ragChunkRow struct {
 	ID        string          `gorm:"column:id;primaryKey"`
 	DatasetID string          `gorm:"column:dataset_id"`
 	DocID     string          `gorm:"column:doc_id"`
+	Lang      string          `gorm:"column:lang;default:''"`
 	Content   string          `gorm:"column:content"`
 	Embedding pgvector.Vector `gorm:"column:embedding"`
 	GroupIDs  pq.Int64Array   `gorm:"column:group_ids;type:int[]"`
@@ -116,35 +120,92 @@ func (s *PGRAG) UpdateDocumentGroupIDs(ctx context.Context, datasetID string, do
 		Update("group_ids", groupArray).Error
 }
 
-func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (string, error) {
-	markdown := req.Content
-	if utils.IsLikelyHTML(req.Content) {
+type chunkDraft struct {
+	lang    string
+	content string
+	seq     int
+}
+
+func (s *PGRAG) prepareMarkdownChunks(raw string) ([]string, error) {
+	markdown := raw
+	if utils.IsLikelyHTML(raw) {
 		var err error
-		markdown, err = s.mdConv.ConvertString(req.Content)
+		markdown, err = s.mdConv.ConvertString(raw)
 		if err != nil {
-			return "", fmt.Errorf("convert html to markdown failed: %w", err)
+			return nil, fmt.Errorf("convert html to markdown failed: %w", err)
 		}
 	}
-
 	chunks, err := SplitMarkdownChunks(markdown, s.chunkTokenLimit)
 	if err != nil {
-		return "", fmt.Errorf("split markdown chunks failed: %w", err)
+		return nil, fmt.Errorf("split markdown chunks failed: %w", err)
 	}
 	if len(chunks) == 0 {
 		trimmed := strings.TrimSpace(markdown)
-		if trimmed == "" {
-			// Empty document: remove stale chunks if any.
-			if err := s.DeleteRecords(ctx, req.DatasetID, []string{req.DocID}); err != nil {
-				return "", err
-			}
-			return req.DocID, nil
+		if trimmed != "" {
+			chunks = []string{trimmed}
 		}
-		chunks = []string{trimmed}
+	}
+	return chunks, nil
+}
+
+func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (string, error) {
+	primaryLang := utils.NormalizeLanguageCode(req.Lang)
+	primaryChunks, err := s.prepareMarkdownChunks(req.Content)
+	if err != nil {
+		return "", err
+	}
+
+	drafts := make([]chunkDraft, 0, len(primaryChunks))
+	for i, c := range primaryChunks {
+		drafts = append(drafts, chunkDraft{lang: primaryLang, content: c, seq: i})
+	}
+
+	if len(req.Translations) > 0 {
+		langKeys := make([]string, 0, len(req.Translations))
+		for k := range req.Translations {
+			langKeys = append(langKeys, k)
+		}
+		sort.Strings(langKeys)
+		seenLang := map[string]struct{}{primaryLang: {}}
+		for _, rawLang := range langKeys {
+			lang := utils.NormalizeLanguageCode(rawLang)
+			if lang == "" {
+				continue
+			}
+			if _, dup := seenLang[lang]; dup {
+				continue
+			}
+			trContent := strings.TrimSpace(req.Translations[rawLang])
+			if trContent == "" {
+				continue
+			}
+			trChunks, err := s.prepareMarkdownChunks(trContent)
+			if err != nil {
+				return "", fmt.Errorf("prepare translation chunks (%s): %w", lang, err)
+			}
+			seenLang[lang] = struct{}{}
+			for i, c := range trChunks {
+				drafts = append(drafts, chunkDraft{lang: lang, content: c, seq: i})
+			}
+		}
+	}
+
+	if len(drafts) == 0 {
+		// Empty document: remove stale chunks if any.
+		if err := s.DeleteRecords(ctx, req.DatasetID, []string{req.DocID}); err != nil {
+			return "", err
+		}
+		return req.DocID, nil
+	}
+
+	texts := make([]string, len(drafts))
+	for i, d := range drafts {
+		texts[i] = d.content
 	}
 
 	// Compute embeddings and validate dimensions outside the DB transaction so failures
 	// or dimension mismatches never delete existing indexed chunks.
-	embeddings, err := s.embedTexts(ctx, chunks)
+	embeddings, err := s.embedTexts(ctx, texts)
 	if err != nil {
 		return "", err
 	}
@@ -155,8 +216,8 @@ func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (s
 	}
 	tagArray := pq.StringArray(req.Tags)
 
-	rows := make([]ragChunkRow, 0, len(chunks))
-	for i, content := range chunks {
+	rows := make([]ragChunkRow, 0, len(drafts))
+	for i, d := range drafts {
 		vec, err := toPgVector(embeddings[i], s.embeddingDim)
 		if err != nil {
 			return "", err
@@ -165,15 +226,16 @@ func (s *PGRAG) UpsertRecords(ctx context.Context, req *UpsertRecordsRequest) (s
 			ID:        uuid.NewString(),
 			DatasetID: req.DatasetID,
 			DocID:     req.DocID,
-			Content:   content,
+			Lang:      d.lang,
+			Content:   d.content,
 			Embedding: vec,
 			GroupIDs:  groupArray,
 			Tags:      tagArray,
-			Seq:       i,
+			Seq:       d.seq,
 		})
 	}
 
-	// Atomically swap old chunks for new chunks in one short transaction.
+	// Atomically swap old chunks (across all languages of this doc) for new chunks in one short transaction.
 	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := s.DeleteRecordsTx(tx, req.DatasetID, []string{req.DocID}); err != nil {
 			return err
@@ -213,7 +275,12 @@ func (s *PGRAG) QueryRecords(ctx context.Context, req *QueryRecordsRequest) (str
 		return rewritten, nil, err
 	}
 
-	candidates, err := s.searchVector(ctx, req.DatasetID, vec, req.GroupIDs, pgVectorTopK)
+	preferredLang := utils.NormalizeLanguageCode(req.Lang)
+	if preferredLang == "" {
+		preferredLang = detectQueryLanguage(rewritten)
+	}
+
+	candidates, err := s.searchHybridWithLangFallback(ctx, req.DatasetID, rewritten, vec, req.GroupIDs, preferredLang, pgVectorTopK)
 	if err != nil {
 		return rewritten, nil, err
 	}
@@ -517,7 +584,77 @@ func (s *PGRAG) rewriteQuery(ctx context.Context, history []*schema.Message, que
 	return rewritten, nil
 }
 
-func (s *PGRAG) searchVector(ctx context.Context, datasetID string, queryVec pgvector.Vector, groupIDs []int, limit int) ([]chunkCandidate, error) {
+func (s *PGRAG) hybridEnabled() bool {
+	if s.config == nil {
+		return true
+	}
+	return s.config.RAG.PG.HybridSearch
+}
+
+// searchHybridWithLangFallback 优先按目标语种执行混合召回（Vector + Keyword RRF），
+// 当目标语种命中不足时优雅回退默认语种（lang = ”）补足候选集，确保未翻译文档仍可被检索。
+func (s *PGRAG) searchHybridWithLangFallback(
+	ctx context.Context,
+	datasetID, query string,
+	queryVec pgvector.Vector,
+	groupIDs []int,
+	preferredLang string,
+	limit int,
+) ([]chunkCandidate, error) {
+	if preferredLang == "" {
+		primary, err := s.searchHybridForLang(ctx, datasetID, query, queryVec, groupIDs, "", true, limit)
+		if err != nil {
+			return nil, err
+		}
+		if len(primary) > 0 {
+			return primary, nil
+		}
+		return s.searchHybridForLang(ctx, datasetID, query, queryVec, groupIDs, "", false, limit)
+	}
+
+	preferred, err := s.searchHybridForLang(ctx, datasetID, query, queryVec, groupIDs, preferredLang, true, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(preferred) >= pgVectorRetrieveK {
+		return preferred, nil
+	}
+
+	fallback, err := s.searchHybridForLang(ctx, datasetID, query, queryVec, groupIDs, "", true, limit)
+	if err != nil {
+		return nil, err
+	}
+	return mergeLangCandidates(preferred, fallback, limit), nil
+}
+
+func (s *PGRAG) searchHybridForLang(
+	ctx context.Context,
+	datasetID, query string,
+	queryVec pgvector.Vector,
+	groupIDs []int,
+	lang string,
+	filterByLang bool,
+	limit int,
+) ([]chunkCandidate, error) {
+	vecCandidates, err := s.searchVector(ctx, datasetID, queryVec, groupIDs, lang, filterByLang, limit)
+	if err != nil {
+		return nil, err
+	}
+	if !s.hybridEnabled() {
+		return vecCandidates, nil
+	}
+	kwCandidates, kwErr := s.searchKeyword(ctx, datasetID, query, groupIDs, lang, filterByLang, limit)
+	if kwErr != nil {
+		s.logger.Warn("keyword hybrid search failed, fallback to vector only", log.Error(kwErr))
+		return vecCandidates, nil
+	}
+	if len(kwCandidates) == 0 {
+		return vecCandidates, nil
+	}
+	return fuseRRF(vecCandidates, kwCandidates, pgHybridRRFK, limit), nil
+}
+
+func (s *PGRAG) searchVector(ctx context.Context, datasetID string, queryVec pgvector.Vector, groupIDs []int, lang string, filterByLang bool, limit int) ([]chunkCandidate, error) {
 	var candidates []chunkCandidate
 	// 必须在事务内执行：SET LOCAL 只作用于当前事务，连接池回收后不影响其他查询
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -545,7 +682,25 @@ func (s *PGRAG) searchVector(ctx context.Context, datasetID string, queryVec pgv
 			}
 		}
 
-		rows, err := tx.Raw(`
+		var sqlText string
+		var args []any
+		if filterByLang {
+			sqlText = `
+SELECT id, doc_id, content, 1 - (embedding <=> ?) AS similarity
+FROM rag_chunks
+WHERE dataset_id = ?
+  AND lang = ?
+  AND (
+    cardinality(group_ids) = 0
+    OR cardinality(?::int[]) = 0
+    OR group_ids && ?::int[]
+  )
+ORDER BY embedding <=> ?
+LIMIT ?
+`
+			args = []any{queryVec, datasetID, lang, pq.Array(groupIDs), pq.Array(groupIDs), queryVec, limit}
+		} else {
+			sqlText = `
 SELECT id, doc_id, content, 1 - (embedding <=> ?) AS similarity
 FROM rag_chunks
 WHERE dataset_id = ?
@@ -556,7 +711,11 @@ WHERE dataset_id = ?
   )
 ORDER BY embedding <=> ?
 LIMIT ?
-`, queryVec, datasetID, pq.Array(groupIDs), pq.Array(groupIDs), queryVec, limit).Rows()
+`
+			args = []any{queryVec, datasetID, pq.Array(groupIDs), pq.Array(groupIDs), queryVec, limit}
+		}
+
+		rows, err := tx.Raw(sqlText, args...).Rows()
 		if err != nil {
 			return err
 		}
@@ -576,6 +735,249 @@ LIMIT ?
 		return nil, err
 	}
 	return candidates, nil
+}
+
+// searchKeyword 执行基于 pg_trgm 的关键词召回；当 pg_trgm 未启用时通过 SAVEPOINT 优雅降级为 ILIKE 子串匹配。
+func (s *PGRAG) searchKeyword(ctx context.Context, datasetID, query string, groupIDs []int, lang string, filterByLang bool, limit int) ([]chunkCandidate, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, nil
+	}
+	escapedLike := "%" + escapeILIKEPattern(q) + "%"
+	var candidates []chunkCandidate
+
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`SAVEPOINT sp_pg_trgm`).Error; err != nil {
+			return err
+		}
+
+		var trgmSQL string
+		var trgmArgs []any
+		if filterByLang {
+			trgmSQL = `
+SELECT id, doc_id, content, GREATEST(word_similarity(?, content), similarity(content, ?)) AS similarity
+FROM rag_chunks
+WHERE dataset_id = ?
+  AND lang = ?
+  AND (
+    cardinality(group_ids) = 0
+    OR cardinality(?::int[]) = 0
+    OR group_ids && ?::int[]
+  )
+  AND (content ILIKE ? ESCAPE '\' OR ? <% content)
+ORDER BY similarity DESC
+LIMIT ?
+`
+			trgmArgs = []any{q, q, datasetID, lang, pq.Array(groupIDs), pq.Array(groupIDs), escapedLike, q, limit}
+		} else {
+			trgmSQL = `
+SELECT id, doc_id, content, GREATEST(word_similarity(?, content), similarity(content, ?)) AS similarity
+FROM rag_chunks
+WHERE dataset_id = ?
+  AND (
+    cardinality(group_ids) = 0
+    OR cardinality(?::int[]) = 0
+    OR group_ids && ?::int[]
+  )
+  AND (content ILIKE ? ESCAPE '\' OR ? <% content)
+ORDER BY similarity DESC
+LIMIT ?
+`
+			trgmArgs = []any{q, q, datasetID, pq.Array(groupIDs), pq.Array(groupIDs), escapedLike, q, limit}
+		}
+
+		rows, err := tx.Raw(trgmSQL, trgmArgs...).Rows()
+		if err == nil {
+			defer rows.Close()
+			candidates = make([]chunkCandidate, 0, limit)
+			for rows.Next() {
+				var item chunkCandidate
+				if scanErr := rows.Scan(&item.ID, &item.DocID, &item.Content, &item.Similarity); scanErr != nil {
+					return scanErr
+				}
+				candidates = append(candidates, item)
+			}
+			if rowsErr := rows.Err(); rowsErr != nil {
+				return rowsErr
+			}
+			return tx.Exec(`RELEASE SAVEPOINT sp_pg_trgm`).Error
+		}
+
+		// pg_trgm 未安装或不可用：回滚到 SAVEPOINT 并降级为 ILIKE 精确子串匹配。
+		if rbErr := tx.Exec(`ROLLBACK TO SAVEPOINT sp_pg_trgm`).Error; rbErr != nil {
+			return rbErr
+		}
+		_ = tx.Exec(`RELEASE SAVEPOINT sp_pg_trgm`).Error
+
+		var likeSQL string
+		var likeArgs []any
+		if filterByLang {
+			likeSQL = `
+SELECT id, doc_id, content, 0.5::float8 AS similarity
+FROM rag_chunks
+WHERE dataset_id = ?
+  AND lang = ?
+  AND (
+    cardinality(group_ids) = 0
+    OR cardinality(?::int[]) = 0
+    OR group_ids && ?::int[]
+  )
+  AND content ILIKE ? ESCAPE '\'
+LIMIT ?
+`
+			likeArgs = []any{datasetID, lang, pq.Array(groupIDs), pq.Array(groupIDs), escapedLike, limit}
+		} else {
+			likeSQL = `
+SELECT id, doc_id, content, 0.5::float8 AS similarity
+FROM rag_chunks
+WHERE dataset_id = ?
+  AND (
+    cardinality(group_ids) = 0
+    OR cardinality(?::int[]) = 0
+    OR group_ids && ?::int[]
+  )
+  AND content ILIKE ? ESCAPE '\'
+LIMIT ?
+`
+			likeArgs = []any{datasetID, pq.Array(groupIDs), pq.Array(groupIDs), escapedLike, limit}
+		}
+
+		likeRows, likeErr := tx.Raw(likeSQL, likeArgs...).Rows()
+		if likeErr != nil {
+			return likeErr
+		}
+		defer likeRows.Close()
+		candidates = make([]chunkCandidate, 0, limit)
+		for likeRows.Next() {
+			var item chunkCandidate
+			if scanErr := likeRows.Scan(&item.ID, &item.DocID, &item.Content, &item.Similarity); scanErr != nil {
+				return scanErr
+			}
+			candidates = append(candidates, item)
+		}
+		return likeRows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return candidates, nil
+}
+
+// fuseRRF 使用 Reciprocal Rank Fusion (1 / (k + rank)) 融合向量与关键词召回列表，
+// 保留可用于相似度阈值过滤的有效分值（不让 RRF 原始小分值被 0.2 阈值误杀）。
+func fuseRRF(vectorCandidates, keywordCandidates []chunkCandidate, k float64, limit int) []chunkCandidate {
+	if k <= 0 {
+		k = pgHybridRRFK
+	}
+	type fusedItem struct {
+		cand  chunkCandidate
+		score float64
+	}
+	byID := make(map[string]*fusedItem, len(vectorCandidates)+len(keywordCandidates))
+
+	for idx, c := range vectorCandidates {
+		rank := float64(idx + 1)
+		if entry, ok := byID[c.ID]; ok {
+			entry.score += 1.0 / (k + rank)
+			if c.Similarity > entry.cand.Similarity {
+				entry.cand.Similarity = c.Similarity
+			}
+		} else {
+			byID[c.ID] = &fusedItem{cand: c, score: 1.0 / (k + rank)}
+		}
+	}
+
+	for idx, c := range keywordCandidates {
+		rank := float64(idx + 1)
+		kwSim := c.Similarity
+		// 关键词命中的 trigram 分值通常低于 cosine，保底 0.25 避免无 reranker 时被 0.2 阈值过滤。
+		if kwSim < 0.25 {
+			kwSim = 0.25
+		}
+		if entry, ok := byID[c.ID]; ok {
+			entry.score += 1.0 / (k + rank)
+			if kwSim > entry.cand.Similarity {
+				entry.cand.Similarity = kwSim
+			}
+		} else {
+			c.Similarity = kwSim
+			byID[c.ID] = &fusedItem{cand: c, score: 1.0 / (k + rank)}
+		}
+	}
+
+	list := make([]*fusedItem, 0, len(byID))
+	for _, item := range byID {
+		list = append(list, item)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].score != list[j].score {
+			return list[i].score > list[j].score
+		}
+		if list[i].cand.Similarity != list[j].cand.Similarity {
+			return list[i].cand.Similarity > list[j].cand.Similarity
+		}
+		return list[i].cand.ID < list[j].cand.ID
+	})
+
+	if limit > 0 && len(list) > limit {
+		list = list[:limit]
+	}
+	out := make([]chunkCandidate, len(list))
+	for i, item := range list {
+		out[i] = item.cand
+	}
+	return out
+}
+
+func mergeLangCandidates(preferred, fallback []chunkCandidate, limit int) []chunkCandidate {
+	seen := make(map[string]struct{}, len(preferred)+len(fallback))
+	out := make([]chunkCandidate, 0, len(preferred)+len(fallback))
+	for _, c := range preferred {
+		if _, ok := seen[c.ID]; ok {
+			continue
+		}
+		seen[c.ID] = struct{}{}
+		out = append(out, c)
+		if limit > 0 && len(out) >= limit {
+			return out
+		}
+	}
+	for _, c := range fallback {
+		if _, ok := seen[c.ID]; ok {
+			continue
+		}
+		seen[c.ID] = struct{}{}
+		out = append(out, c)
+		if limit > 0 && len(out) >= limit {
+			return out
+		}
+	}
+	return out
+}
+
+func detectQueryLanguage(query string) string {
+	var hasHan, hasLatin bool
+	for _, r := range query {
+		if unicode.Is(unicode.Han, r) {
+			hasHan = true
+			break
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			hasLatin = true
+		}
+	}
+	if hasHan {
+		return "zh-CN"
+	}
+	if hasLatin {
+		return "en-US"
+	}
+	return ""
+}
+
+func escapeILIKEPattern(s string) string {
+	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return replacer.Replace(s)
 }
 
 func (s *PGRAG) rerankChunks(ctx context.Context, query string, candidates []chunkCandidate) ([]chunkCandidate, error) {
