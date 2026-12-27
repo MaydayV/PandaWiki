@@ -1,5 +1,19 @@
 # 乘风版更新日志
 
+## 版本 FV2.6.23（main） — 安全加固、PG 混合检索与 Git Push 自动双语 RAG 闭环
+
+- **安全与权限边界加固（含上游 PR #1856 移植）**：
+  - 修复 JWT 鉴权与知识库/文档组 ACL 边界（补齐目标 KB 校验、阻断非空/关闭权限节点被空组通配检索、存量空组权限安全兜底）；移植上游 PR #1856 保护流式与管理接口。
+  - 修复 `tags` 显式更新为 `NULL`、模型切换/重建维度校验与失败恢复、以及 `RAG` 分片删除-重建非原子导致的检索真空问题。
+  - 统一后端 Markdown 渲染依赖（移除冗余 `blackfriday` 死依赖，统一 `goldmark`），补充后端 CI 竞态单测门禁（18 个测试包 `-race` 全绿）。
+- **Postgres 混合检索与并发加速**：
+  - `RAG_PROVIDER=pg` 升级为 `pgvector` + `pg_trgm`（RRF 融合）混合检索，并补充全量建库 SQL 与幂等增量列/索引升级（`full_fresh_deploy.sql` + `ensureUpgradedColumns`）。
+  - 提升嵌入 RAG Job Worker 与 GitHub 同步并发吞吐，修复过期 Worker 租约与并发重建切库竞态。
+- **Git Push 自动增量双语翻译与双语 RAG 索引闭环**：
+  - GitHub MD 同步卡片新增可选自动增量 AI 翻译开关；push 更新正文或摘要后按实际源版本哈希精确入队，保护人工译文不被覆盖，并驱动多语言 RAG 隔离索引与按语种检索路由。
+- **运维可观测与文档精简**：
+  - 新增 `/ready` 真实探活端点（校验 Postgres + Redis 连通性），精简维护文档（`AGENTS.md` / `CLAUDE.md`）。
+
 ## 版本 FV2.6.22 — 前台 ESLint 16.4.6 对齐与 React Hooks / 路由规范化修复
 
 - **前台开发依赖对齐（`web/app`）**：

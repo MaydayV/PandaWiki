@@ -19,20 +19,20 @@ PandaWiki 乘风版（Fly Version）是基于 [PandaWiki 开源项目](https://g
 | --- | --- |
 | 版本号 | `FV2.6.22.2111` |
 | 默认分支 | `main` |
-| 运行时 | Caddy + Postgres + Redis + API + App |
-| RAG | `RAG_PROVIDER=pg`（pgvector） |
+| 运行时 | Caddy + Postgres + Redis + API + App（含 `/health` 与 `/ready` 探活） |
+| RAG | `RAG_PROVIDER=pg`（pgvector + `pg_trgm` RRF 混合检索） |
 | 对象存储 | OSS / S3 兼容端点 |
 
 详细变更见 [`docs/CHANGELOG_FV.md`](docs/CHANGELOG_FV.md) 与 [`docs/VERSION_NOTES.md`](docs/VERSION_NOTES.md)。
 
 ## 功能
 
-- AI 辅助创作、问答、搜索（Postgres `pgvector` + 全文检索）
-- 富文本 / Markdown 编辑，支持多种导出格式
-- GitHub 私有仓库 MD 文章同步：以 Git 为唯一内容真源，自动按目录与 front-matter 识别分类、图片转存 OSS、增量自动发布并触发 RAG 更新
+- AI 辅助创作、问答、搜索（Postgres `pgvector` + `pg_trgm` RRF 混合检索、双语隔离索引与按语种 RAG 路由）
+- 富文本 / Markdown 编辑与多语言 AI 翻译，支持多种导出格式
+- GitHub 私有仓库 MD 文章同步：以 Git 为唯一内容真源，自动按目录与 front-matter 识别分类、图片转存 OSS、并发增量自动发布，并支持可选的 Git Push 自动增量 AI 翻译与双语 RAG 索引闭环
 - 知识库更新群聊推送（支持飞书、钉钉 Webhook 通知模板）
 - 网页挂件、钉钉 / 飞书 / 企业微信等机器人集成
-- 安全与凭据加密：支持 `ENCRYPTION_KEY` 加密落库 API Token / 访问口令 / GitHub PAT，以及 `TRUST_PROXY` 可信代理限频防护
+- 安全与运维加固：支持 `ENCRYPTION_KEY` 加密落库凭据、`TRUST_PROXY` 可信代理限频、细粒度知识库与节点组 ACL 鉴权、RAG 原子分片写入，以及 `/health` 存活与 `/ready`（Postgres + Redis 真实探活）端点
 
 ## 部署
 
